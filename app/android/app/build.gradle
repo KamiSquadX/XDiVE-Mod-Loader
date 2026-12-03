@@ -1,0 +1,27 @@
+plugins { id 'com.android.application' }
+// X DiVE Mod Loader. Version goes up by one alpha step per build: 0.0.1alpha, 0.0.2alpha, ...
+def xdVersion = project.findProperty('xdVersion') ?: '0.0.7alpha'
+def xdCode = (project.findProperty('xdCode') ?: '7') as int
+def sdl3Dir = file("${rootDir}/../third_party/SDL3")
+android {
+    namespace 'com.xdive.modloader'
+    compileSdk 34
+    ndkVersion '27.0.12077973'
+    defaultConfig {
+        applicationId 'com.xdive.modloader'
+        minSdk 28
+        targetSdk 34
+        versionCode xdCode
+        versionName xdVersion
+        externalNativeBuild { cmake {
+            arguments '-DANDROID_STL=c++_static', '-DCMAKE_BUILD_TYPE=Release', "-DXD_VERSION=${xdVersion}", "-DSDL3_DIR_SRC=${sdl3Dir.absolutePath.replace(File.separator, '/')}"
+            abiFilters 'arm64-v8a', 'x86_64'
+            targets 'main'
+        } }
+    }
+    externalNativeBuild { cmake { path 'jni/CMakeLists.txt'; version '3.22.1' } }
+    sourceSets { main { java.srcDirs += new File(sdl3Dir, 'android-project/app/src/main/java') } }
+    packagingOptions { jniLibs { useLegacyPackaging true; keepDebugSymbols += ['**/libxdtool.so', '**/libxdmod.so', '**/libxdboot.so'] } }
+    buildTypes { release { minifyEnabled false; signingConfig signingConfigs.debug } }
+    lint { abortOnError false }
+}

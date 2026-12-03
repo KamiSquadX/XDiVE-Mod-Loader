@@ -1,0 +1,27 @@
+# Only the mod loader's source is published. Everything else in this folder (game files, saves,
+# other people's mods, decompiled code, test backups, build output) stays local.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/LICENSE
+!/THIRD_PARTY_NOTICES.md
+!/app/
+!/core/
+!/loader/
+/loader/*
+!/loader/json.h
+!/inject/
+/inject/*
+!/inject/boot_x64.c
+
+# build output and machine-specific files
+/app/android/.gradle/
+/app/android/build/
+/app/android/app/build/
+/app/android/app/.cxx/
+/app/android/local.properties
+/app/android/app/src/main/jniLibs/
+*.apk
+*.so
+*.o
