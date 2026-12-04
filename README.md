@@ -4,7 +4,7 @@ Loads PC mods for **MEGA MAN X DiVE Offline** on Android. Copy PC mods (Tangerin
 from Nexus Mods) to your device, tick the ones you want, press **START**, and the game opens with them loaded.
 The mods are converted for Android on the device itself, so there is nothing to do on a PC.
 
-> Alpha software. Back up your saves before playing with mods, and don't use cloud upload with a modded save.
+> Alpha software. Back up your saves before playing with mods.
 
 ## Requirements
 
