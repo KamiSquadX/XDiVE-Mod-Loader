@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -28,7 +29,7 @@
 #include "imgui_internal.h"
 
 #ifndef XD_VERSION
-#define XD_VERSION "0.0.7alpha"
+#define XD_VERSION "0.0.9alpha"
 #endif
 
 // ---------------------------------------------------------------- theme (recomp-ui default)
@@ -58,7 +59,10 @@ static std::mutex g_suMx; static pid_t g_suPid = 0; static FILE *g_suIn, *g_suOu
 static void suClose() { if (g_suIn) fclose(g_suIn); if (g_suOut) fclose(g_suOut); g_suIn = g_suOut = nullptr; if (g_suPid) { kill(g_suPid, SIGKILL); waitpid(g_suPid, nullptr, 0); } g_suPid = 0; }
 static bool suOpen() {
     int a[2], b[2]; if (pipe(a) || pipe(b)) return false; pid_t p = fork(); if (p < 0) return false;
-    if (p == 0) { dup2(a[0], 0); dup2(b[1], 1); dup2(b[1], 2); for (int fd = 3; fd < 1024; fd++) close(fd); execlp("su", "su", (char*)nullptr); execl("/system/bin/su", "su", (char*)nullptr); execl("/system/xbin/su", "su", (char*)nullptr); _exit(127); }
+    if (p == 0) { dup2(a[0], 0); dup2(b[1], 1); dup2(b[1], 2); for (int fd = 3; fd < 1024; fd++) close(fd); execlp("su", "su", (char*)nullptr);
+        // root apps that do not put su on the PATH (newer Magisk keeps it in /debug_ramdisk; KernelSU, APatch)
+        for (const char* d : {"/system/bin/su", "/system/xbin/su", "/debug_ramdisk/su", "/sbin/su", "/data/adb/ksu/bin/su", "/data/adb/ap/bin/su", "/system_ext/bin/su", "/product/bin/su", "/vendor/bin/su", "/su/bin/su"}) execl(d, "su", (char*)nullptr);
+        _exit(127); }
     close(a[0]); close(b[1]); g_suPid = p; g_suIn = fdopen(a[1], "w"); g_suOut = fdopen(b[0], "r"); return g_suIn && g_suOut;
 }
 static bool runRoot(const std::string& args, const std::function<void(const std::string&)>& line) {
@@ -89,16 +93,25 @@ static bool javaCall(const char* name, bool wantBool) {
     if (m) { if (wantBool) r = env->CallBooleanMethod(act, m); else env->CallVoidMethod(act, m); }
     if (env->ExceptionCheck()) env->ExceptionClear(); env->DeleteLocalRef(c); env->DeleteLocalRef(act); return r;
 }
+static int javaInt(const char* name) {
+    JNIEnv* env = (JNIEnv*)SDL_GetAndroidJNIEnv(); jobject act = (jobject)SDL_GetAndroidActivity(); if (!env || !act) return 0;
+    jclass c = env->GetObjectClass(act); jmethodID m = env->GetMethodID(c, name, "()I"); int r = m ? env->CallIntMethod(act, m) : 0;
+    if (env->ExceptionCheck()) { env->ExceptionClear(); r = 0; } env->DeleteLocalRef(c); env->DeleteLocalRef(act); return r;
+}
+static int g_maxHz = 0;   // the screen's highest refresh rate
 static bool g_filesOk = false, g_hasSu = false;
-static bool findSu() { for (const char* d : {"/system/bin/su", "/system/xbin/su", "/sbin/su", "/debug_ramdisk/su", "/su/bin/su", "/system_ext/bin/su", "/vendor/bin/su"}) { struct stat st; if (stat(d, &st) == 0) return true; } return false; }
+static bool findSu() {   // a hint only: Magisk's su folder can be hidden from apps, so Automatic START also just asks su
+    for (const char* d : {"/system/bin/su", "/system/xbin/su", "/sbin/su", "/debug_ramdisk/su", "/su/bin/su", "/system_ext/bin/su", "/vendor/bin/su", "/data/adb/ksu/bin/su", "/data/adb/ap/bin/su", "/product/bin/su"}) { struct stat st; if (stat(d, &st) == 0) return true; }
+    if (const char* path = getenv("PATH")) { std::string p = path; size_t a = 0; while (a <= p.size()) { size_t e = p.find(':', a); if (e == std::string::npos) e = p.size(); if (e > a && access((p.substr(a, e - a) + "/su").c_str(), X_OK) == 0) return true; a = e + 1; } }
+    return false; }
 
 // ---------------------------------------------------------------- state
 struct Mod { std::string id, name, author, version, desc; bool code = false, converted = false, on = false; };
 static std::vector<Mod> g_mods; static std::mutex g_mx; static std::atomic<bool> g_busy{false}, g_scanning{false};
 static std::string g_rootState = "Reading the mods folder...";  static bool g_rootOk = false;
 enum View { DASH, MODS, SETTINGS, PICK }; static View g_view = DASH; static int g_sel = 0; static char g_search[128];
-struct RunState { std::vector<std::string> log; std::string step, scriptOut; int prog = 0, total = 0; bool done = false, ok = false, show = false, finished = false, script = false, scriptRan = false; std::vector<std::string> problems; } g_run;
-struct Settings { bool saveProtection = false, closeAfterStart = false, verboseLog = false; std::string root; int startMethod = 0; } g_set;   // startMethod: 0 auto, 1 root app (su), 2 Run script as root (Thor settings)   // root: the XDiVEModLoader folder (Android path)
+struct RunState { std::vector<std::string> log; std::string step, scriptOut; int prog = 0, total = 0; bool done = false, ok = false, show = false, finished = false, script = false, scriptRan = false; std::vector<std::string> problems, notes; } g_run;
+struct Settings { bool saveProtection = false, closeAfterStart = false, verboseLog = false, unlockFps = true, importSaves = false; std::string root, steamId; std::set<std::string> importSlots; int startMethod = 0; } g_set;   // startMethod: 0 auto, 1 root app (su), 2 Run script as root (Thor settings)   // root: the XDiVEModLoader folder (Android path)
 static std::string jsonStr(const std::string& s) { std::string o = "\""; for (char c : s) { if (c == '"' || c == '\\') o += '\\'; o += c; } return o + "\""; }
 static std::string pretty(const std::string& p) {   // as the player knows it from a file manager
     if (p.compare(0, 19, "/storage/emulated/0") == 0) return "Internal storage" + p.substr(19);
@@ -110,13 +123,14 @@ static std::string settingsPath() { return g_dataDir + "/settings.json"; }
 static void saveSettings() {
     std::set<std::string> on; if (g_mods.empty()) on = g_savedOn; else for (auto& m : g_mods) if (m.on) on.insert(m.id);
     std::string s = "{\"enabled\":["; bool f = true; for (auto& id : on) { s += (f ? "" : ",") + jsonStr(id); f = false; }
-    s += "],\"saveProtection\":" + std::string(g_set.saveProtection ? "true" : "false") + ",\"closeAfterStart\":" + (g_set.closeAfterStart ? "true" : "false") + ",\"verboseLog\":" + (g_set.verboseLog ? "true" : "false") + ",\"root\":" + jsonStr(g_set.root) + ",\"startMethod\":" + std::to_string(g_set.startMethod) + "}";
+    s += "],\"saveProtection\":" + std::string(g_set.saveProtection ? "true" : "false") + ",\"closeAfterStart\":" + (g_set.closeAfterStart ? "true" : "false") + ",\"verboseLog\":" + (g_set.verboseLog ? "true" : "false") + ",\"root\":" + jsonStr(g_set.root) + ",\"startMethod\":" + std::to_string(g_set.startMethod) + ",\"startV\":2" + ",\"fpsOff\":" + (g_set.unlockFps ? "false" : "true") + ",\"importSaves\":" + (g_set.importSaves ? "true" : "false") + ",\"steamId\":" + jsonStr(g_set.steamId) + ",\"importSlots\":[";
+    { bool f2 = true; for (auto& sl : g_set.importSlots) { s += (f2 ? "" : ",") + jsonStr(sl); f2 = false; } } s += "]}";
     FILE* fp = fopen(settingsPath().c_str(), "w"); if (fp) { fputs(s.c_str(), fp); fclose(fp); }
 }
 static std::set<std::string> loadSettings() {
     std::set<std::string> on; FILE* fp = fopen(settingsPath().c_str(), "r"); if (!fp) return on; std::string s; char b[4096]; size_t n; while ((n = fread(b, 1, sizeof b, fp)) > 0) s.append(b, n); fclose(fp);
     json::V v; if (!json::parse(s, v)) return on; for (auto& e : v["enabled"].a) on.insert(e.str()); g_savedOn = on;
-    g_set.saveProtection = v["saveProtection"].b; g_set.closeAfterStart = v["closeAfterStart"].b; g_set.verboseLog = v["verboseLog"].b; g_set.root = v["root"].str(); g_set.startMethod = (int)v["startMethod"].num(); return on;
+    g_set.saveProtection = v["saveProtection"].b; g_set.closeAfterStart = v["closeAfterStart"].b; g_set.verboseLog = v["verboseLog"].b; g_set.root = v["root"].str(); g_set.startMethod = v["startV"].num() >= 2 ? (int)v["startMethod"].num() : 0; g_set.unlockFps = !v["fpsOff"].b; g_set.importSaves = v["importSaves"].b; g_set.steamId = v["steamId"].str(); g_set.importSlots.clear(); for (auto& e : v["importSlots"].a) g_set.importSlots.insert(e.str()); return on;
 }
 static void rescan() {
     if (g_scanning.exchange(true)) return;
@@ -130,27 +144,47 @@ static void rescan() {
         else { g_rootOk = false; g_rootState = "The mods folder could not be read. Check that file access is allowed, then tap Rescan.\n" + out.substr(0, 300); }
         g_scanning = false; }).detach();
 }
-static bool useScript() { return g_set.startMethod == 2 || (g_set.startMethod == 0 && !g_hasSu); }
+static std::atomic<int> g_autoRoot{-1};   // Automatic: -1 not tried yet, 1 a root app answered, 0 no root app (Run script as root)
+static bool useScript() { return g_set.startMethod == 2 || (g_set.startMethod == 0 && (g_autoRoot == 0 || (g_autoRoot < 0 && !g_hasSu))); }
 static void runLine(const std::string& l) { auto& r = g_run;   // one line of the worker's START output (g_mx held)
     if (!l.compare(0, 5, "STEP ")) r.step = l.substr(5); else if (!l.compare(0, 9, "PROGRESS ")) { int a = 0, b = 0; if (sscanf(l.c_str() + 9, "%d %d", &a, &b) == 2) { r.prog = a; r.total = b; } }
-    else if (!l.compare(0, 8, "PROBLEM ")) r.problems.push_back(l.substr(8)); else if (!l.compare(0, 5, "DONE ")) { r.step = l.substr(5); r.ok = true; r.finished = true; } else if (!l.compare(0, 6, "ERROR ")) { r.step = l.substr(6); r.ok = false; r.finished = true; }
+    else if (!l.compare(0, 8, "PROBLEM ")) r.problems.push_back(l.substr(8)); else if (!l.compare(0, 6, "SAVES ")) { r.notes.push_back(l.substr(6)); g_set.importSaves = false; saveSettings(); } else if (!l.compare(0, 5, "DONE ")) { r.step = l.substr(5); r.ok = true; r.finished = true; } else if (!l.compare(0, 6, "ERROR ")) { r.step = l.substr(6); r.ok = false; r.finished = true; }
     if (!l.compare(0, 15, "SCRIPT finished") && !r.finished) { r.finished = true; r.ok = false; r.step = "The start script ended before X DiVE started. See logs/script.txt in the loader folder."; }
     r.log.push_back(l); if (r.log.size() > 400) r.log.erase(r.log.begin()); }
 static std::string startArgs(const std::string& modsFile) {
     std::string a = "start --root " + shellQuote(g_set.root) + " --mods-file " + shellQuote(modsFile) + " --lib " + shellQuote(g_libDir) + " --self-lib " + shellQuote(g_libDir);
-    if (g_set.saveProtection) a += " --flag SAVEPROTECT"; return a; }
+    if (g_set.saveProtection) a += " --flag SAVEPROTECT";
+    if (g_set.unlockFps && g_maxHz > 60) a += " --flag FPS_" + std::to_string(g_maxHz);
+    if (g_set.importSaves && !g_set.importSlots.empty()) { std::string l; for (auto& sl : g_set.importSlots) l += (l.empty() ? "" : ",") + sl; a += " --import-saves " + shellQuote(l); if (!g_set.steamId.empty()) a += " --steam-id " + shellQuote(g_set.steamId); }
+    return a; }
 static bool writeText(const std::string& p, const std::string& t) { FILE* f = fopen(p.c_str(), "w"); if (!f) return false; fputs(t.c_str(), f); fclose(f); return true; }
 static bool readAll(const std::string& p, std::string& t) { FILE* f = fopen(p.c_str(), "r"); if (!f) return false; t.clear(); char b[8192]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) t.append(b, n); fclose(f); return true; }
 static std::atomic<int> g_waitGen{0};
+static void startWith(bool useScriptRunner, const std::string& list);
 static void startGame() {
     if (g_busy.exchange(true)) return;
     std::string list; { std::lock_guard<std::mutex> lk(g_mx); for (auto& m : g_mods) if (m.on) list += m.id + "\n"; g_run = RunState(); g_run.show = true; g_run.step = "Preparing"; }
-    if (!useScript()) {   // a root app (Magisk, KernelSU, ...): run START directly
+    if (g_set.startMethod != 0) { startWith(g_set.startMethod == 2, list); return; }
+    // Automatic: ask for root (Magisk, KernelSU, APatch...). With no root app at all, use Run script as root (AYN Thor).
+    // A root app that is there but says no is reported as such: that device has no Thor script to fall back to.
+    { std::lock_guard<std::mutex> lk(g_mx); g_run.step = "Checking for root access (allow it if your root app asks)"; }
+    std::thread([list] {
+        std::vector<std::string> said; bool ok = runRoot("version", [&said](const std::string& l) { said.push_back(l); });
+        if (!ok && !said.empty()) {   // su exists (it answered) but refused
+            { std::lock_guard<std::mutex> lk(g_mx); g_autoRoot = -1; g_run.log.push_back("Root app answered: " + said.front()); g_run.done = true; g_run.ok = false;
+              g_run.step = "Your root app (Magisk, KernelSU, APatch...) refused root for X DiVE Mod Loader.\nOpen the root app and allow X DiVE Mod Loader (Magisk: Superuser tab, or the + button there), then press START again.\nIf this device has no root app (AYN Thor), set START to \"Run script as root\" in Settings."; }
+            g_busy = false; return; }
+        g_autoRoot = ok ? 1 : 0; if (ok) g_hasSu = true;
+        { std::lock_guard<std::mutex> lk(g_mx); g_run.log.push_back(ok ? "Root app found: START runs with it" : "No root app answered: using Run script as root"); }
+        startWith(!ok, list); }).detach();
+}
+static void startWith(bool useScriptRunner, const std::string& list) {
+    if (!useScriptRunner) {   // a root app (Magisk, KernelSU, ...): run START directly
         std::string modsFile = g_dataDir + "/enabled.txt"; writeText(modsFile, list); chmod(modsFile.c_str(), 0644); chmod(g_dataDir.c_str(), 0711);
         std::string args = startArgs(modsFile);
         std::thread([args] {
             bool ok = runRoot(args, [](const std::string& l) { std::lock_guard<std::mutex> lk(g_mx); runLine(l); });
-            { std::lock_guard<std::mutex> lk(g_mx); g_run.done = true; if (!ok && !g_run.finished) { g_run.ok = false; g_run.step = "Root access was refused or is not available. In Settings, set START to \"Run script as root\" if your device has that (AYN Thor)."; } }
+            { std::lock_guard<std::mutex> lk(g_mx); g_run.done = true; if (!ok && !g_run.finished) { g_run.ok = false; g_run.step = g_set.startMethod == 0 ? "Root access stopped while starting. Press START to try again." : "Root access was refused or is not available. In Settings, set START to Automatic."; } }
             g_busy = false; rescan(); }).detach();
         return;
     }
@@ -207,6 +241,18 @@ static void startGame() {
         { std::lock_guard<std::mutex> lk(g_mx); if (gen == g_waitGen) g_run.done = true; }
         g_busy = false; rescan(); }).detach();
 }
+
+// ---------------------------------------------------------------- Steam saves (Settings)
+struct SteamSaves { bool loading = false, read = false; json::V v; } g_steam;
+static char g_steamIdBuf[40];
+static void readSteamSaves() {
+    { std::lock_guard<std::mutex> lk(g_mx); if (g_steam.loading || g_set.root.empty()) return; g_steam.loading = true; }
+    std::string args; { std::lock_guard<std::mutex> lk(g_mx); args = "steamsaves --root " + shellQuote(g_set.root) + (g_set.steamId.empty() ? std::string() : " --steam-id " + shellQuote(g_set.steamId)); }
+    std::thread([args] { std::string out; runTool(args, [&](const std::string& l) { out += l; }); json::V v; bool ok = json::parse(out, v) && v.t == json::OBJ;
+        std::lock_guard<std::mutex> lk(g_mx); g_steam.loading = false; g_steam.read = true; g_steam.v = ok ? v : json::V();
+        if (ok && g_set.importSlots.empty()) for (auto& e : v["slots"].a) if (e["listed"].b) g_set.importSlots.insert(e["slot"].str()); }).detach();
+}
+static std::string slotName(const std::string& s) { return s == "AUTO_SAVE" ? "Auto save" : s.compare(0, 10, "SAVE_DATA_") == 0 ? "Slot " + s.substr(10) : s; }
 
 // ---------------------------------------------------------------- widgets
 static bool primaryButton(const char* label, ImVec2 size, bool enabled = true) {
@@ -314,7 +360,7 @@ static void dashboard(float w, float h) {
     ImGui::BeginChild("game", ImVec2(lw, h), ImGuiChildFlags_Borders);
     ImGui::PushFont(g_bold); ImGui::Text("X DiVE Offline"); ImGui::PopFont(); ImGui::TextColored(C_MUTED, "jp.co.capcom.rxdoff  (Play Store 1.0.2)"); ImGui::Spacing();
     ImGui::TextColored(g_rootOk ? C_OK : C_WARN, "%s", g_rootState.c_str());
-    ImGui::TextColored(C_MUTED, "START uses:"); ImGui::SameLine(); ImGui::TextWrapped("%s", useScript() ? "Run script as root (device settings)" : "root app"); ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
+    ImGui::TextColored(C_MUTED, "START uses:"); ImGui::SameLine(); ImGui::TextWrapped("%s", g_set.startMethod == 1 ? "root app" : g_set.startMethod == 2 ? "Run script as root (device settings)" : g_autoRoot == 1 ? "Automatic: root app" : g_autoRoot == 0 ? "Automatic: Run script as root" : "Automatic (root app if there is one, otherwise Run script as root)"); ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
     ImGui::TextColored(C_MUTED, "Mods folder"); ImGui::TextWrapped("%s/mods", pretty(g_set.root).c_str()); ImGui::Spacing();
     ImGui::TextColored(C_MUTED, "Installed mods"); ImGui::Text("%d found, %d enabled", (int)g_mods.size(), on); ImGui::Spacing();
     if (ImGui::Button(g_scanning ? "Scanning..." : "Rescan mods folder", ImVec2(-1, 0))) rescan();
@@ -323,7 +369,7 @@ static void dashboard(float w, float h) {
     sectionTitle("H O W   T O   A D D   M O D S"); ImGui::Spacing();
     ImGui::TextWrapped("1. Download PC mods (Tangerine / BepInEx format) from Nexus Mods.\n2. Copy each mod folder into %s/mods. Folders like BepInEx/mods/... work as they are. Put .cfg files in the config folder.\n3. Open Mods, switch on the ones you want, then press START.\n\nThe loader converts new mods for Android the first time (this can take a minute), installs them, and starts X DiVE with them loaded. Switching a mod off and pressing START removes it again.", pretty(g_set.root).c_str());
     ImGui::Spacing(); if (code) ImGui::TextColored(C_WARN, "%d enabled mod(s) contain PC code (.dll). Their data loads, but their custom code needs an Android port.", code);
-    if (!g_run.log.empty() && !g_run.show) { ImGui::Spacing(); sectionTitle("L A S T   S T A R T"); ImGui::TextColored(g_run.ok ? C_OK : C_BAD, "%s", g_run.step.c_str()); for (auto& p : g_run.problems) ImGui::TextColored(C_WARN, "- %s", p.c_str()); }
+    if (!g_run.log.empty() && !g_run.show) { ImGui::Spacing(); sectionTitle("L A S T   S T A R T"); ImGui::TextColored(g_run.ok ? C_OK : C_BAD, "%s", g_run.step.c_str()); for (auto& n : g_run.notes) ImGui::TextColored(C_OK, "- %s", n.c_str()); for (auto& p : g_run.problems) ImGui::TextColored(C_WARN, "- %s", p.c_str()); }
     ImGui::EndChild();
 }
 static void modsView(float w, float h) {
@@ -356,21 +402,50 @@ static void modsView(float w, float h) {
 }
 static void settingsView(float w, float h) {
     ImGui::BeginChild("set", ImVec2(w, h), ImGuiChildFlags_Borders); dragScroll();
-    sectionTitle("S A V E S"); ImGui::Spacing();
-    if (ImGui::Checkbox("Save protection (experimental, off by default)", &g_set.saveProtection)) saveSettings();
-    ImGui::TextColored(C_MUTED, "Reserved for a later version: keeps saves safe when modded items are equipped and a mod is removed."); ImGui::Spacing();
+    sectionTitle("S T E A M   S A V E S"); ImGui::Spacing();
+    { static bool asked = false; if (!asked) { asked = true; readSteamSaves(); } }
+    { std::lock_guard<std::mutex> lk(g_mx); const json::V& v = g_steam.v;
+      ImGui::PushStyleColor(ImGuiCol_Text, C_MUTED); ImGui::TextWrapped("Bring your PC (Steam) progress to this device. Copy the PC game's save files into %s/saves: the files with 32-character names (like EA1851C2C704EDBCA7A1BC02DFA279F4), plus steam_autocloud.vdf from the game's SaveData folder if you have it.", pretty(g_set.root).c_str()); ImGui::PopStyleColor();
+      if (g_steam.loading || !g_steam.read) ImGui::TextColored(C_MUTED, "Reading the saves folder...");
+      else {
+        if (!v["error"].str().empty()) ImGui::TextColored(C_WARN, "%s", v["error"].str().c_str()); else if (v.t != json::OBJ) ImGui::TextColored(C_WARN, "The saves folder could not be read.");
+        if (v["files"].num() > 0 && !v["matched"].b) { ImGui::SetNextItemWidth(px(300)); if (!g_steamIdBuf[0] && !g_set.steamId.empty()) snprintf(g_steamIdBuf, sizeof g_steamIdBuf, "%s", g_set.steamId.c_str());
+            ImGui::InputTextWithHint("##sid", "Steam friend code", g_steamIdBuf, sizeof g_steamIdBuf, ImGuiInputTextFlags_CharsDecimal); ImGui::SameLine();
+            if (ImGui::Button("Check")) { g_set.steamId = g_steamIdBuf; saveSettings(); g_steam.read = false; }
+            ImGui::TextColored(C_MUTED, "Steam shows your friend code in Friends > Add a Friend."); }
+        if (v["matched"].b) {
+            for (auto& e : v["slots"].a) { std::string sl = e["slot"].str(); bool on = g_set.importSlots.count(sl) > 0; char t[200];
+                if (e["listed"].b) { time_t st = (time_t)e["saved"].num(); char d[40] = "?"; if (st > 0) strftime(d, sizeof d, "%Y-%m-%d %H:%M", localtime(&st)); long pt = (long)e["time"].num();
+                    snprintf(t, sizeof t, "%s    %ld h %02ld min played, saved %s", slotName(sl).c_str(), pt / 3600, pt / 60 % 60, d); }
+                else snprintf(t, sizeof t, "%s    (not in the Steam slot list, cannot be imported)", slotName(sl).c_str());
+                ImGui::PushID(sl.c_str()); if (!e["listed"].b) ImGui::BeginDisabled();
+                if (ImGui::Checkbox(t, &on) && tapOk()) { if (on) g_set.importSlots.insert(sl); else g_set.importSlots.erase(sl); saveSettings(); }
+                if (!e["listed"].b) ImGui::EndDisabled(); ImGui::PopID(); }
+            if (!v["slots"].a.empty()) {
+                if (ImGui::Checkbox("Import the ticked slots at the next START", &g_set.importSaves)) saveSettings();
+                ImGui::PushStyleColor(ImGuiCol_Text, C_MUTED); ImGui::TextWrapped("Each ticked slot replaces the same slot in X DiVE on this device (Auto save to Auto save, Slot 1 to Slot 1...). Your current X DiVE saves are backed up to saves/backup first. If you used mods on PC, turn on the same mods here before loading those saves."); ImGui::PopStyleColor();
+                if (!v["androidKeys"].b) ImGui::TextColored(C_WARN, "X DiVE may need to run once with this loader version first, so the loader learns its save names. If the import cannot run yet, START says so and it runs at the next START."); } }
+        if (ImGui::Button("Check the saves folder again")) g_steam.read = false; }
+    }
+    { bool again; { std::lock_guard<std::mutex> lk(g_mx); again = !g_steam.read && !g_steam.loading; } if (again) readSteamSaves(); }
+    ImGui::Spacing();
+    sectionTitle("G A M E"); ImGui::Spacing();
+    if (g_maxHz > 60) { char t[96]; snprintf(t, sizeof t, "Unlock frame rate (up to this screen's maximum, %d FPS)", g_maxHz); if (ImGui::Checkbox(t, &g_set.unlockFps)) saveSettings();
+        ImGui::PushStyleColor(ImGuiCol_Text, C_MUTED); ImGui::TextWrapped("X DiVE's Settings > Graphics > FPS gets a third choice at this screen's highest refresh rate, like the PC version: %d on this screen (a 144 or 165 Hz screen gets 144 or 165). Pick it in the game. Applies from the next START.", g_maxHz); ImGui::PopStyleColor(); }
+    else { ImGui::PushStyleColor(ImGuiCol_Text, C_MUTED); ImGui::TextWrapped("Frame rate: this screen runs at 60 Hz or less, so X DiVE's 30 and 60 FPS choices already cover it."); ImGui::PopStyleColor(); }
+    ImGui::Spacing();
     sectionTitle("L A U N C H E R"); ImGui::Spacing();
     if (ImGui::Checkbox("Close the loader after X DiVE starts", &g_set.closeAfterStart)) saveSettings();
     if (ImGui::Checkbox("Show the full log while starting", &g_set.verboseLog)) saveSettings(); ImGui::Spacing();
     sectionTitle("S T A R T"); ImGui::Spacing();
     { const char* items[] = {"Automatic", "Root app (Magisk, KernelSU...)", "Run script as root (AYN Thor settings)"}; ImGui::SetNextItemWidth(px(460));
       if (ImGui::Combo("How START gets root", &g_set.startMethod, items, 3)) saveSettings();
-      ImGui::TextColored(C_MUTED, "%s", g_hasSu ? "A root app was found on this device." : "No root app was found. START writes start.sh for your device's Run script as root option.");
+      ImGui::PushStyleColor(ImGuiCol_Text, C_MUTED); ImGui::TextWrapped("%s", g_set.startMethod == 0 ? "Automatic (recommended): START asks for root first (Magisk, KernelSU, APatch...). With no root app it writes start.sh for the device's Run script as root option (AYN Thor)." : g_set.startMethod == 1 ? "Always uses a root app. Pick Automatic if START keeps failing." : "Always writes start.sh for Run script as root. Pick Automatic if your device has a root app."); ImGui::PopStyleColor();
       ImGui::Spacing(); }
     sectionTitle("F I L E S"); ImGui::Spacing();
     { std::string r = pretty(g_set.root); ImGui::TextColored(C_MUTED, "Loader folder"); ImGui::TextWrapped("%s", r.c_str());
       if (ImGui::Button("Change folder...", ImVec2(px(220), 0))) openPicker(false);
-      ImGui::Spacing(); ImGui::TextWrapped("mods: PC mod folders\nconfig: .cfg files for code mods\nsaves: Steam save import (later version)\nlogs: last-start.log\ncache: converted mods (safe to delete)\nGame files replaced for icons are backed up next to the game and restored when you change mods."); }
+      ImGui::Spacing(); ImGui::TextWrapped("mods: PC mod folders\nconfig: .cfg files for code mods\nsaves: Steam save files to import (backups of replaced saves go in saves/backup)\nlogs: last-start.log\ncache: converted mods (safe to delete)\nGame files replaced for icons are backed up next to the game and restored when you change mods."); }
     ImGui::EndChild();
 }
 static void runPopup(float w) {
@@ -387,6 +462,7 @@ static void runPopup(float w) {
         if (!g_run.scriptOut.empty()) ImGui::TextColored(C_WARN, "Script output:\n%s", g_run.scriptOut.c_str());
         if (g_run.total) ImGui::ProgressBar((float)g_run.prog / g_run.total, ImVec2(-1, 0)); else if (!g_run.done && (!g_run.script || g_run.scriptRan)) ImGui::ProgressBar(-1.0f * (float)ImGui::GetTime(), ImVec2(-1, 0));
         ImGui::BeginChild("log", ImVec2(-1, px(g_set.verboseLog ? 300 : 150)), ImGuiChildFlags_Borders); dragScroll();
+        for (auto& n : g_run.notes) ImGui::TextColored(C_OK, "%s", n.c_str());
         for (auto& p : g_run.problems) ImGui::TextColored(C_WARN, "%s", p.c_str());
         if (g_set.verboseLog || g_run.done) for (auto& l : g_run.log) ImGui::TextColored(C_MUTED, "%s", l.c_str()); if (!g_run.done) ImGui::SetScrollHereY(1.0f);
         ImGui::EndChild();
@@ -408,7 +484,7 @@ int main(int, char**) {
     auto loadFont = [](const char* path, float size) -> ImFont* { size_t n = 0; void* d = SDL_LoadFile(path, &n); if (!d) return ImGui::GetIO().Fonts->AddFontDefault(); ImFontConfig c; c.FontDataOwnedByAtlas = true; void* own = IM_ALLOC(n); memcpy(own, d, n); SDL_free(d); return ImGui::GetIO().Fonts->AddFontFromMemoryTTF(own, (int)n, size, &c); };
     g_font = loadFont("fonts/LatoLatin-Regular.ttf", px(20)); g_bold = loadFont("fonts/LatoLatin-Bold.ttf", px(21)); g_big = loadFont("fonts/LatoLatin-Regular.ttf", px(28));
     applyTheme(); ImGui_ImplSDL3_InitForOpenGL(win, gl); ImGui_ImplOpenGL3_Init("#version 300 es");
-    signal(SIGPIPE, SIG_IGN); loadSettings(); g_hasSu = findSu(); g_filesOk = javaCall("hasAllFiles", true); bool begun = false;
+    signal(SIGPIPE, SIG_IGN); loadSettings(); g_hasSu = findSu(); g_filesOk = javaCall("hasAllFiles", true); g_maxHz = javaInt("maxRefreshRate"); bool begun = false;
     bool quit = false;
     while (!quit) {
         SDL_Event e; while (SDL_PollEvent(&e)) { ImGui_ImplSDL3_ProcessEvent(&e); if (e.type == SDL_EVENT_QUIT) quit = true;

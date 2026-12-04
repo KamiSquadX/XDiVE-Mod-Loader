@@ -10,12 +10,23 @@
 #ifndef _WIN32
 #include "device.h"
 #endif
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sched.h>
+#include <unistd.h>
+// Root apps (Magisk, KernelSU...) often run root inside the requesting app's mount namespace. Since Android 11 that view
+// hides every other app's data folder, so the game would not be found. As root, use the system's own view (init's).
+static void useGlobalMounts() { if (getuid() != 0) return; int fd = open("/proc/1/ns/mnt", O_RDONLY | O_CLOEXEC); if (fd < 0) return; setns(fd, CLONE_NEWNS); close(fd); }
+#endif
 #ifndef XD_VERSION
 #define XD_VERSION "0.0.2alpha"
 #endif
 
 static void say(const std::string& s) { printf("%s\n", s.c_str()); fflush(stdout); }
 int main(int argc, char** argv) {
+#ifndef _WIN32
+    useGlobalMounts();
+#endif
     if (argc < 2) { say("xdtool " XD_VERSION); return 1; }
     std::string cmd = argv[1]; std::vector<std::string> pos, stock, apks, mods; std::string shaders;
     for (int i = 2; i < argc; i++) { std::string a = argv[i];
@@ -33,6 +44,7 @@ int main(int argc, char** argv) {
             for (auto& p : r.problems) say("PROBLEM " + p); say("RESULT bundles=" + std::to_string(r.bundles)); return ok ? 0 : 4; }
 #ifndef _WIN32
         if (cmd == "scan") { dev::Options o; for (size_t k = 0; k + 1 < pos.size(); k++) if (pos[k] == "--root") o.root = pos[k + 1]; say(dev::scanJson(o.root)); return 0; }
+        if (cmd == "steamsaves") { std::string r, id; for (size_t k = 0; k + 1 < pos.size(); k++) { if (pos[k] == "--root") r = pos[k + 1]; if (pos[k] == "--steam-id") id = pos[k + 1]; } say(dev::steamSavesJson(r, id)); return 0; }
         if (cmd == "volumes") { say(dev::volumesJson()); return 0; }
         if (cmd == "dirs" && pos.size() == 1) { say(dev::dirsJson(pos[0])); return 0; }
         if (cmd == "mkdir" && pos.size() == 1) { return conv::makeDirs(dev::realPath(pos[0])) ? (say("OK"), 0) : (say("ERROR could not create the folder"), 4); }
@@ -40,7 +52,9 @@ int main(int argc, char** argv) {
         if (cmd == "move" && pos.size() == 2) { return dev::moveData(pos[0], pos[1], say) ? (say("OK"), 0) : 4; }
         if (cmd == "start") { dev::Options o; std::string modsFile;
             for (size_t k = 0; k < pos.size(); k++) { const std::string& a = pos[k]; auto nx = [&]() { return k + 1 < pos.size() ? pos[++k] : std::string(); };
-                if (a == "--root") o.root = nx(); else if (a == "--pkg") o.pkg = nx(); else if (a == "--mods-file") modsFile = nx(); else if (a == "--lib") o.libDir = nx(); else if (a == "--self-lib") o.selfLibDir = nx(); else if (a == "--flag") o.flags.push_back(nx()); else if (a == "--no-launch") o.noLaunch = true; else if (a == "--status") o.status = nx(); }
+                if (a == "--root") o.root = nx(); else if (a == "--pkg") o.pkg = nx(); else if (a == "--mods-file") modsFile = nx(); else if (a == "--lib") o.libDir = nx(); else if (a == "--self-lib") o.selfLibDir = nx(); else if (a == "--flag") o.flags.push_back(nx()); else if (a == "--no-launch") o.noLaunch = true; else if (a == "--status") o.status = nx();
+                else if (a == "--import-saves") { std::string l = nx(); size_t q = 0; while (q <= l.size()) { size_t e = l.find(',', q); if (e == std::string::npos) e = l.size(); if (e > q) o.importSlots.push_back(l.substr(q, e - q)); q = e + 1; } }
+                else if (a == "--steam-id") o.steamId = nx(); }
 #if defined(__aarch64__)
             o.selfAbi = "arm64";
 #else

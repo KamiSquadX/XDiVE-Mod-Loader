@@ -142,6 +142,36 @@ static void preloadSounds() { // main thread only: the game's own loader for sou
 static Obj* (*o_Factory)(int, int, const Method*);
 static Obj* h_Factory(int character, int sub, const Method* m) { L("controller lookup: character %d sub %d", character, sub); preloadSounds(); if (g_irisOn && character == g_irisId) { g_pending = true; return irisType(); } g_pending = false; return o_Factory(character, sub, m); }
 
+// ---------------------------------------------------------------- frame rate
+// The game's settings show a third FPS choice only on ROG phones (DeviceHelper.IsROGPhone gives the rate to offer).
+// With FPS_<n> from the loader, every device answers "yes, offer <n>" (the display's highest refresh rate).
+static int g_fps;
+static bool (*o_IsROG)(int32_t*, const Method*);
+static bool h_IsROG(int32_t* rate, const Method* m) { if (g_fps > 60) { if (rate) *rate = g_fps; return true; } return o_IsROG(rate, m); }
+static int g_lastTarget = -1;
+static Klass* clsNs(const char* ns, const char* name) { size_t n; auto as = il2cpp_domain_get_assemblies(il2cpp_domain_get(), &n); for (size_t i = 0; i < n; i++) if (auto k = il2cpp_class_from_name(il2cpp_assembly_get_image(as[i]), ns, name)) return k; return nullptr; }
+static void logTarget() { Klass* ak = clsNs("UnityEngine", "Application"); auto g = ak ? find(ak, "get_targetFrameRate", 0) : nullptr; Obj* r = g ? call(g, nullptr, nullptr, "targetFrameRate") : nullptr; int v = r ? *(int*)il2cpp_object_unbox(r) : -2; if (v != g_lastTarget) { L("frame rate target now %d", v); g_lastTarget = v; } }
+
+// ---------------------------------------------------------------- save names (for Steam save import)
+// The game names each save slot MD5("LOCAL-<slot>-<player id>"); the id is only known inside the game. Once the game has
+// read its saves, the names it uses are written to xdmods/savekeys.txt for the loader (read-only for the game's data).
+static std::string g_keysLast; static int g_keysTick;
+static Obj* singleton(const char* name) { Klass* k = cls(name); void* f = k ? ffind(k, "_instance") : nullptr; Obj* o = nullptr; if (f) il2cpp_field_static_get_value(f, &o); return o; }
+static void saveKeys() {
+    if (g_keysTick++ % 20) return;
+    static std::string why; auto wait = [](const char* w) { if (why != w) { why = w; L("save names: waiting (%s)", w); } };
+    Klass* k = cls("SaveLoadHelper"); Klass* ik = cls("SaveIndex"); if (!k || !ik) return wait("classes missing");
+    Obj* h = singleton("SaveLoadHelper"); if (!h) return wait("no SaveLoadHelper yet"); if (!singleton("GooglePalyServiceHelper")) return wait("no Google Play helper yet");
+    bool loaded = false; void* lf = ffind(k, "Loaded"); if (lf) il2cpp_field_get_value(h, lf, &loaded); if (!loaded) return wait("saves not read yet");
+    auto mk = il2cpp_class_get_method_from_name(k, "MakeKey", 1); auto mb = il2cpp_class_get_method_from_name(k, "MakeBriefKey", 0); if (!mk || !mb) return wait("MakeKey missing");
+    Obj* b = call(mb, nullptr, nullptr, "MakeBriefKey"); if (!b) return; std::string s = "BRIEF " + str(b) + "\n";
+    for (const char* n : {"AUTO_SAVE", "SAVE_DATA_1", "SAVE_DATA_2", "SAVE_DATA_3", "SAVE_DATA_4", "SAVE_DATA_5"}) {
+        void* f = il2cpp_class_get_field_from_name(ik, n); if (!f) return; int32_t v = 0; il2cpp_field_static_get_value(f, &v);
+        void* a[1] = {&v}; Obj* key = call(mk, nullptr, a, "MakeKey"); if (!key) return; s += std::string(n) + " " + str(key) + "\n"; }
+    if (s == g_keysLast) return; g_keysLast = s;
+    FILE* f = fopen(ROOT "/savekeys.txt", "w"); if (f) { fputs(s.c_str(), f); fclose(f); L("save names recorded for Steam save import"); } else L("save names could not be written");
+}
+
 // ---------------------------------------------------------------- loader
 struct Watch { std::string mgr, name, file; bool text; void* key; int32_t id; std::string skey; std::vector<int32_t> ids; std::vector<std::string> skeys; Obj* dict = nullptr; bool sentinelSet = false; };
 static std::vector<Watch> g_watch; static std::vector<std::string> g_bundleFiles; static std::string g_bundleSentinel;
@@ -182,6 +212,8 @@ static void tick() {
     if (g_first && (g_irisWanted || !g_weaponAcb.empty())) {
         if (g_irisWanted) { g_irisOn = irisInit(); L("iris: %s", g_irisOn ? "ready" : "NOT ready"); }
         auto fm = find(cls("CharacterControlFactory"), "GetCharacterControlType", 2); if (fm) hook(*(void**)fm, (void*)h_Factory, (void**)&o_Factory, "GetCharacterControlType"); }
+    if (g_fps) logTarget();
+    saveKeys();
     if (g_first) L("mods loaded"); g_first = false;
 }
 static void (*o_Update)(Obj*, const Method*);
@@ -200,6 +232,8 @@ static void* run(void*) {
     for (int i = 0; i < 1200; i++) { if (il2cpp_domain_get()) break; usleep(100000); }
     Thread* t = il2cpp_thread_attach(il2cpp_domain_get());
     for (int i = 0; i < 1800; i++) { Klass* mk = cls("AssetsBundleManager"); void* f = mk ? ffind(mk, "_instance") : nullptr; Obj* m = nullptr; if (f) il2cpp_field_static_get_value(f, &m); if (m && fget(m, "dictBundleID")) break; usleep(200000); }
+    for (auto& f : list(ROOT)) if (f.compare(0, 4, "FPS_") == 0) g_fps = atoi(f.c_str() + 4);
+    if (g_fps > 60) { Klass* dh = cls("DeviceHelper"); auto m = dh ? find(dh, "IsROGPhone", 1) : nullptr; if (m && hook(*(void**)m, (void*)h_IsROG, (void**)&o_IsROG, "IsROGPhone")) L("frame rate: settings offer up to %d FPS", g_fps); else L("frame rate: could not add the %d FPS choice", g_fps); }
     std::vector<std::string> mods = enabledMods(); L("%zu mods enabled", mods.size());
     for (auto& m : mods) {
         std::string base = std::string(ROOT "/") + m; L("mod %s", m.c_str());

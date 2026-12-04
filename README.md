@@ -21,7 +21,7 @@ The mods are converted for Android on the device itself, so there is nothing to 
 3. Pick where the loader keeps its files. An `XDiVEModLoader` folder is made there with:
    - `mods/`: PC mod folders, as they come (`BepInEx/mods/...` layouts work)
    - `config/`: `.cfg` files for code mods
-   - `saves/`: reserved for Steam save import (later version)
+   - `saves/`: Steam (PC) save files to import; replaced Android saves are backed up in `saves/backup`
    - `logs/`: `last-start.log` and `script.txt`, useful when something goes wrong
 4. Copy mods into `mods/`, tap **Rescan**, open **Mods** and tick the ones you want.
 5. Press **START**.
@@ -37,6 +37,11 @@ The first START converts new mods (a minute or more); later starts reuse the con
 - Mod tables and text, new and replacement asset bundles (models, textures, effects), sounds, and icons/sprites
   (`AssetRemap`), including new skins in extra skin slots.
 - PC shaders are swapped for the game's Android ones, and PC texture formats are converted.
+- **Unlock frame rate**: the game's FPS setting gets a third choice at the screen's highest refresh rate, like the PC
+  version (120 on the AYN Thor, 144 or 165 on screens that support them). On by default, in the loader's Settings.
+- **Steam save import**: copy the PC save files (32-character names, plus `steam_autocloud.vdf` if you have it) into
+  `saves/`, tick the slots in Settings > Steam saves and press START. Each slot replaces the same slot on the device;
+  the device's saves are backed up first. X DiVE has to have run once with the loader so it knows the game's save names.
 - **Code mods (.dll)**: their data loads, but their C# code does not run on Android. Code needs a hand-written port;
   the Zinogre Iris character from MHR Collab Restored is ported. Other collab characters (MHR, DMC, Street Fighter)
   load but don't play properly yet.
@@ -58,10 +63,10 @@ Needs the Android SDK, NDK 27.0.12077973, Gradle 8.11 and a JDK 17+ (Android Stu
 
 ```sh
 cd app
-bash build_natives.sh 0.0.7alpha          # libxdtool / libxdmod / libxdboot into android/app/src/main/jniLibs
+bash build_natives.sh 0.0.9alpha          # libxdtool / libxdmod / libxdboot into android/app/src/main/jniLibs
 cd android
 echo "sdk.dir=/path/to/Android/Sdk" > local.properties
-gradle assembleRelease -PxdVersion=0.0.7alpha -PxdCode=7
+gradle assembleRelease -PxdVersion=0.0.9alpha -PxdCode=9
 ```
 
 `build_natives.sh` expects the NDK under `$LOCALAPPDATA/Android/Sdk/ndk/27.0.12077973` (Windows); change `N=` in the

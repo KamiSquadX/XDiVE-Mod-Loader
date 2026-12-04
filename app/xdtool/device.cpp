@@ -18,9 +18,11 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <map>
 #include <set>
 #include "../../loader/json.h"
 #include "convert.h"
+#include "saves.h"
 
 namespace dev {
 using conv::listDir; using conv::isDir; using conv::makeDirs; using u::Bytes;
@@ -234,6 +236,40 @@ static bool loadInto(int pid, const std::string& lib) {
     return true;
 }
 
+// ------------------------------------------------------------------ Steam saves
+// The Android key names depend on the game's player id, so the mod library records them while the game runs
+// (xdmods/savekeys.txt, kept as cache/savekeys.txt). Without them, the not-signed-in id "00000" is used when the
+// game's slot list is found under it.
+static std::map<std::string, std::string> androidKeys(const std::string& root, const std::string& xml) {
+    std::map<std::string, std::string> k; std::string t; conv::readText(root + "/cache/savekeys.txt", t);
+    size_t p = 0; while (p < t.size()) { size_t e = t.find('\n', p); if (e == std::string::npos) e = t.size(); std::string l = t.substr(p, e - p); p = e + 1; size_t sp = l.find(' '); if (sp != std::string::npos && l.compare(0, 6, "PLAYER")) k[l.substr(0, sp)] = l.substr(sp + 1); }
+    if (k.count("BRIEF")) return k; k.clear();
+    if (!xml.empty() && !saves::prefString(xml, saves::slotKey("BRIEF", "00000")).empty()) { k["BRIEF"] = saves::slotKey("BRIEF", "00000"); for (auto* sl : saves::kSlots) k[sl] = saves::slotKey(sl, "00000"); }
+    return k; }
+std::string steamSavesJson(const std::string& userRoot, const std::string& id) {
+    std::string root = realPath(userRoot); saves::Steam s = saves::readSteam(root + "/saves", id); std::string t; conv::readText(root + "/cache/savekeys.txt", t);
+    return saves::steamJson(s, t.find("BRIEF ") != std::string::npos); }
+static void importSteam(const Options& o, const std::string& root, const Game& g) {
+    out("STEP Importing Steam saves");
+    std::string prefs = g.dataDir + "/shared_prefs/" + g.pkg + ".v2.playerprefs.xml", xml;
+    if (!conv::readText(prefs, xml) || xml.find("</map>") == std::string::npos) { out("PROBLEM Steam saves not imported: X DiVE has no save file on this device yet. Play it once, then press START again."); return; }
+    saves::Steam s = saves::readSteam(root + "/saves", o.steamId); if (!s.matched) { out("PROBLEM Steam saves not imported: " + s.error); return; }
+    auto ak = androidKeys(root, xml);
+    if (!ak.count("BRIEF")) { out("PROBLEM Steam saves not imported yet: X DiVE has to run once with this loader version first (it tells the loader its save names). Play, close X DiVE, then press START again."); return; }
+    char ts[32]; time_t now = time(nullptr); strftime(ts, sizeof ts, "%Y%m%d-%H%M%S", localtime(&now));
+    std::string bdir = root + "/saves/backup", bname = std::string("android-saves-") + ts + ".xml"; makeDirs(bdir);
+    if (!conv::writeText(bdir + "/" + bname, xml)) { out("PROBLEM Steam saves not imported: could not back up the current saves to saves/backup"); return; }
+    conv::writeText(g.dataDir + "/xdmod-backup/" + bname, xml);
+    int n = saves::applyToPrefs(s, o.importSlots, ak, xml, [](const std::string& m) { out("INFO saves: " + m); });
+    if (!n) { out("PROBLEM no Steam save slot could be imported"); return; }
+    std::string ctx = ctxOf(prefs); struct stat ps; stat(prefs.c_str(), &ps); std::string tmp = prefs + ".xdtmp";
+    if (!conv::writeText(tmp, xml)) { out("PROBLEM Steam saves not imported: the game's save file could not be written"); return; }
+    chown(tmp.c_str(), ps.st_uid, ps.st_gid); chmod(tmp.c_str(), ps.st_mode & 07777); label(tmp, ctx);
+    if (rename(tmp.c_str(), prefs.c_str())) { unlink(tmp.c_str()); out("PROBLEM Steam saves not imported: the game's save file could not be replaced"); return; }
+    unlink((prefs + ".bak").c_str());
+    out("SAVES " + std::to_string(n) + " Steam save slot(s) imported. Your previous X DiVE saves on this device were backed up to saves/backup/" + bname);
+}
+
 // ------------------------------------------------------------------ start
 static int pidOf(const std::string& pkg) { std::string p = sh("pidof " + pkg); return atoi(p.c_str()); }
 static std::string now() { char b[32]; time_t t = time(nullptr); strftime(b, sizeof b, "%H:%M:%S", localtime(&t)); return b; }
@@ -270,6 +306,9 @@ int start(const Options& o, Out cb) {
     // icons and other images for the whole set
     std::string sprites; if (!modDirs.empty()) { std::string sig; for (auto& d : modDirs) sig += modSig(d); sig = u::md5hex(sig + want); sprites = root + "/cache/sprites/" + sig;
         if (!isDir(sprites + "/bundles") || conv::findCI(sprites, "bundles.json").empty()) { out("STEP Adding mod icons to the game's image sets"); removeTree(root + "/cache/sprites"); conv::Result r; conv::buildSprites(modDirs, stock, sprites, r, [](const std::string& s) { out("INFO " + s); }); for (auto& p : r.problems) out("PROBLEM " + p); } }
+    // save names recorded by the mod library last time (the folder is rebuilt below)
+    { std::string k; if (conv::readText(g.extDir + "/xdmods/savekeys.txt", k) && k.find("BRIEF ") != std::string::npos) conv::writeText(root + "/cache/savekeys.txt", k); }
+    if (!o.importSlots.empty()) importSteam(o, root, g);
     // install
     out("STEP Installing into the game"); std::string xm = g.extDir + "/xdmods", inst; std::set<std::string> old;
     if (conv::readText(xm + "/installed.txt", inst)) { size_t p = 0; while (p < inst.size()) { size_t e = inst.find('\n', p); if (e == std::string::npos) e = inst.size(); if (e > p) old.insert(inst.substr(p, e - p)); p = e + 1; } }

@@ -17,7 +17,10 @@ struct Options {
     std::string selfAbi;
     bool noLaunch = false;
     std::string status;                                  // extra copy of the log the loader app can read directly (its private folder)
+    std::vector<std::string> importSlots;                // Steam save slots to copy into the game before it starts
+    std::string steamId;                                 // SteamID64 or friend code, when the saves folder has no steam_autocloud.vdf
 };
+std::string steamSavesJson(const std::string& userRoot, const std::string& steamId);
 int start(const Options& o, Out out);
 std::vector<std::string> findMods(const std::string& root);
 std::string scanJson(const std::string& root);

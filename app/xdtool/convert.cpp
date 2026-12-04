@@ -119,11 +119,13 @@ static bool convertBundle(u::Bundle& b, const ShaderIndex& sh, Result& r, std::v
         u::Serialized sf = u::Serialized::parse(node.data); sf.platform = 13;
         std::vector<std::string> ext; for (auto& e : sf.externals) ext.push_back(lower(e.path));
         int shaderType = -1;
+        // read every shader's name with the bundle's own (PC) type before any shader type is swapped for the Android one
+        std::map<int64_t, std::string> names; for (auto& o : sf.objects) if (sf.classOf(o) == 48) { try { names[o.pathId] = shaderName(sf.read(o)); } catch (const std::exception& ex) { names[o.pathId] = std::string("?") + ex.what(); } }
         for (auto& o : sf.objects) {
             int cid = sf.classOf(o);
             if (cid == 48) {
                 const ShaderIndex::Entry* src = sh.byPathId(o.pathId);
-                if (!src) { std::string nm; try { nm = shaderName(sf.read(o)); } catch (...) {} src = sh.byName(nm); if (!src) { missing.push_back(nm.empty() ? std::to_string(o.pathId) : nm); continue; } }
+                if (!src) { std::string nm = names[o.pathId]; src = sh.byName(nm); if (!src) { missing.push_back(nm.empty() ? std::to_string(o.pathId) : nm); continue; } }
                 u::Reader rr(src->data); u::Val v = u::readVal(sh.type.node, rr);
                 if (auto* deps = v.get("m_Dependencies")) for (size_t i = 0; i < deps->items.size() && i < src->deps.size(); i++) { auto& d = deps->items[i]; const std::string& p = src->deps[i].first; if (p.empty()) continue;
                     auto it = std::find(ext.begin(), ext.end(), lower(p)); if (it != ext.end()) d.at("m_FileID").setInt((int64_t)(it - ext.begin() + 1)); else { d.at("m_FileID").setNum(0); d.at("m_PathID").setNum(0); } }

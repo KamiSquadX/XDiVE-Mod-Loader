@@ -22,5 +22,10 @@ public class LoaderActivity extends SDLActivity {
             } catch (Exception e) { }
         });
     }
+    public int maxRefreshRate() {   // highest refresh rate the screen supports, in Hz
+        try { float best = 0; android.view.Display d = getWindowManager().getDefaultDisplay();
+            if (Build.VERSION.SDK_INT >= 23) for (android.view.Display.Mode m : d.getSupportedModes()) best = Math.max(best, m.getRefreshRate());
+            best = Math.max(best, d.getRefreshRate()); return Math.round(best); } catch (Exception e) { return 0; }
+    }
     public void openSettings() { runOnUiThread(() -> { try { Intent i = new Intent(Settings.ACTION_SETTINGS); i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); startActivity(i); } catch (Exception e) { } }); }
 }
