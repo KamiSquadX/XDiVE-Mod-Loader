@@ -83,9 +83,10 @@ static bool openStock(const Stock& s, const std::string& n, u::Bundle& b, Bytes&
 // ------------------------------------------------------------------ shader index
 static std::string shaderName(const u::Val& v) { auto& vv = const_cast<u::Val&>(v); if (auto* pf = vv.get("m_ParsedForm")) if (auto* n = pf->get("m_Name")) return n->s; if (auto* n = vv.get("m_Name")) return n->s; return ""; }
 bool ShaderIndex::build(const Stock& s, const Log& log) {
-    shaders.clear(); haveType = false; std::map<int64_t, size_t> at; int files = 0;
+    shaders.clear(); cabs.clear(); haveType = false; std::map<int64_t, size_t> at; int files = 0;
     for (auto& n : s.names()) {
         u::Bundle b; Bytes key; if (!openStock(s, n, b, key)) continue; files++;
+        for (auto& node : b.nodes) if (node.path.size() > 4 && lower(node.path.substr(0, 4)) == "cab-" && node.path.find('.') == std::string::npos) cabs[lower(node.path)] = n;
         for (auto& node : b.nodes) { if (!u::isSerializedNode(node)) continue; u::Serialized sf; try { sf = u::Serialized::parse(node.data); } catch (...) { continue; }
             for (auto& o : sf.objects) { if (sf.classOf(o) != 48) continue;
                 auto it = at.find(o.pathId); if (it != at.end() && shaders[it->second].data.size() >= o.data.size()) continue;
@@ -99,25 +100,32 @@ bool ShaderIndex::build(const Stock& s, const Log& log) {
     return haveType && !shaders.empty();
 }
 bool ShaderIndex::save(const std::string& path) const {
-    u::Writer w; w.cstr("XDSHIDX1"); u::dumpBlob(w, type.node, 22); w.raw(type.oldHash.size() == 16 ? type.oldHash : Bytes(16)); w.u32((uint32_t)type.deps.size()); for (auto d : type.deps) w.u32(d);
+    u::Writer w; w.cstr("XDSHIDX2"); u::dumpBlob(w, type.node, 22); w.raw(type.oldHash.size() == 16 ? type.oldHash : Bytes(16)); w.u32((uint32_t)type.deps.size()); for (auto d : type.deps) w.u32(d);
     w.u32((uint32_t)shaders.size()); for (auto& e : shaders) { w.u64(e.pathId); w.cstr(e.name); w.u32((uint32_t)e.data.size()); w.raw(e.data); w.u32((uint32_t)e.deps.size()); for (auto& d : e.deps) { w.cstr(d.first); w.u64(d.second); } }
+    w.u32((uint32_t)cabs.size()); for (auto& kv : cabs) { w.cstr(kv.first); w.cstr(kv.second); }
     return writeFile(path, w.b);
 }
 bool ShaderIndex::load(const std::string& path) {
     Bytes b; if (!readFile(path, b)) return false;
-    try { u::Reader r(b); if (r.cstr() != "XDSHIDX1") return false; type = u::SType(); type.classId = 48; type.node = u::parseBlob(r, 22); type.hasNode = true; type.oldHash = r.bytes(16); uint32_t dc = r.u32(); for (uint32_t i = 0; i < dc; i++) type.deps.push_back(r.i32());
+    try { u::Reader r(b); if (r.cstr() != "XDSHIDX2") return false;   // older indexes have no CAB list: rebuilt type = u::SType(); type.classId = 48; type.node = u::parseBlob(r, 22); type.hasNode = true; type.oldHash = r.bytes(16); uint32_t dc = r.u32(); for (uint32_t i = 0; i < dc; i++) type.deps.push_back(r.i32());
         uint32_t n = r.u32(); shaders.clear(); for (uint32_t i = 0; i < n; i++) { Entry e; e.pathId = r.i64(); e.name = r.cstr(); e.data = r.bytes(r.u32()); uint32_t k = r.u32(); for (uint32_t j = 0; j < k; j++) { std::string p = r.cstr(); e.deps.push_back({p, r.i64()}); } shaders.push_back(std::move(e)); }
+        uint32_t nc = r.u32(); cabs.clear(); for (uint32_t i = 0; i < nc; i++) { std::string k = r.cstr(); cabs[k] = r.cstr(); }
         haveType = true; return true; } catch (...) { return false; }
 }
 const ShaderIndex::Entry* ShaderIndex::byPathId(int64_t id) const { for (auto& e : shaders) if (e.pathId == id) return &e; return nullptr; }
 const ShaderIndex::Entry* ShaderIndex::byName(const std::string& n) const { for (auto& e : shaders) if (e.name == n) return &e; return nullptr; }
 
 // ------------------------------------------------------------------ one bundle
-static bool convertBundle(u::Bundle& b, const ShaderIndex& sh, Result& r, std::vector<std::string>& missing, const Log& log) {
+static bool convertBundle(u::Bundle& b, const ShaderIndex& sh, Result& r, std::vector<std::string>& missing, const Log& log, std::set<std::string>* refs = nullptr) {
     for (auto& node : b.nodes) {
         if (!u::isSerializedNode(node)) continue;
         u::Serialized sf = u::Serialized::parse(node.data); sf.platform = 13;
+        // Unity's built-in resources are named with capitals on Android ("Resources/unity_builtin_extra"); PC-built bundles
+        // use lower case, which Android does not find, so every material using a built-in shader drew magenta
+        for (auto& e : sf.externals) { std::string lo = lower(e.path);
+            if (lo == "resources/unity_builtin_extra") e.path = "Resources/unity_builtin_extra"; }
         std::vector<std::string> ext; for (auto& e : sf.externals) ext.push_back(lower(e.path));
+        if (refs) for (auto& e : ext) if (e.compare(0, 9, "archive:/") == 0) refs->insert(e.substr(9, e.find('/', 9) - 9));   // archive:/cab-x/cab-x
         int shaderType = -1;
         // read every shader's name with the bundle's own (PC) type before any shader type is swapped for the Android one
         std::map<int64_t, std::string> names; for (auto& o : sf.objects) if (sf.classOf(o) == 48) { try { names[o.pathId] = shaderName(sf.read(o)); } catch (const std::exception& ex) { names[o.pathId] = std::string("?") + ex.what(); } }
@@ -155,19 +163,31 @@ bool convertMod(const std::string& mod, const std::string& out, const ShaderInde
     makeDirs(out);
     for (const char* t : {"Tables", "TextTables"}) { std::string s = findCI(mod, t); if (!s.empty()) copyTree(s, out + "/" + t); }
     std::string remap = findCI(mod, "FileRemap.json"); std::string bundlesJson = "{\"bundles\":[";
-    bool firstB = true; auto addB = [&](const std::string& name, const std::string& hash, size_t size) { bundlesJson += (firstB ? "" : ",") + std::string("{\"name\":\"") + jsonEsc(name) + "\",\"hash\":\"" + hash + "\",\"size\":" + std::to_string(size) + "}"; firstB = false; };
+    bool firstB = true; auto addB = [&](const std::string& name, const std::string& hash, size_t size, const std::vector<std::string>& deps = {}, const std::vector<std::string>& gameFiles = {}) {
+        std::string d, g; for (auto& x : deps) d += (d.empty() ? "\"" : ",\"") + jsonEsc(x) + "\""; for (auto& x : gameFiles) g += (g.empty() ? "\"" : ",\"") + jsonEsc(x) + "\"";
+        bundlesJson += (firstB ? "" : ",") + std::string("{\"name\":\"") + jsonEsc(name) + "\",\"hash\":\"" + hash + "\",\"size\":" + std::to_string(size) + ",\"deps\":[" + d + "],\"depFiles\":[" + g + "]}"; firstB = false; };
     makeDirs(out + "/bundles");
     std::string cfgPath = findCI(mod, "AssetBundleConfig.json"), abDir = findCI(mod, "AssetBundles");
     if (!cfgPath.empty()) {
         std::string s; json::V cfg; if (!readText(cfgPath, s) || !json::parse(s, cfg)) { r.problems.push_back("AssetBundleConfig.json is not valid JSON"); return false; }
+        // the mod's own bundles by CAB name (to tell which referenced files are the mod's and which are the game's)
+        std::map<std::string, std::string> modCabs;
+        auto bundlePath = [&](const std::string& name) { std::string p = abDir; size_t st = 0;
+            while (!p.empty() && st <= name.size()) { size_t e = name.find('/', st); std::string part = name.substr(st, e == std::string::npos ? std::string::npos : e - st); p = findCI(p, part); if (e == std::string::npos) break; st = e + 1; }
+            return p; };
+        for (auto& c : cfg["ListAssetbundleId"].a) { std::string p = bundlePath(c["name"].str()); Bytes raw; if (p.empty() || !readFile(p, raw) || !u::xorKeyFor(raw).empty()) continue;
+            try { u::Bundle b = u::Bundle::parse(raw); for (auto& node : b.nodes) if (lower(node.path.substr(0, 4)) == "cab-" && node.path.find('.') == std::string::npos) modCabs[lower(node.path)] = c["name"].str(); } catch (...) {} }
         for (auto& c : cfg["ListAssetbundleId"].a) {
             std::string name = c["name"].str(); std::string p = abDir; size_t st = 0;
             while (!p.empty() && st <= name.size()) { size_t e = name.find('/', st); std::string part = name.substr(st, e == std::string::npos ? std::string::npos : e - st); p = findCI(p, part); if (e == std::string::npos) break; st = e + 1; }
             Bytes raw; if (p.empty() || !readFile(p, raw)) { r.problems.push_back("bundle file missing: " + name); continue; }
             std::vector<std::string> miss;
             try { Bytes key = u::xorKeyFor(raw); if (!key.empty()) { r.problems.push_back("bundle is encrypted: " + name); continue; }
-                u::Bundle b = u::Bundle::parse(raw); convertBundle(b, sh, r, miss, log); Bytes outB = b.save();
-                std::string hash = u::md5hex("xdmod/" + name); writeFile(out + "/bundles/" + hash, outB); addB(name, hash, outB.size()); r.bundles++;
+                std::set<std::string> refs; u::Bundle b = u::Bundle::parse(raw); convertBundle(b, sh, r, miss, log, &refs); Bytes outB = b.save();
+                std::string hash = u::md5hex("xdmod/" + name); writeFile(out + "/bundles/" + hash, outB); std::vector<std::string> deps, gameFiles; for (auto& x : c["dependencies"].a) deps.push_back(x.str());
+                if (deps.empty())   // no dependency list (some mods ship without one): the files the bundle refers to are its dependencies
+                    for (auto& cab : refs) { auto m = modCabs.find(cab); if (m != modCabs.end()) { if (m->second != name) deps.push_back(m->second); } else { auto g = sh.cabs.find(cab); if (g != sh.cabs.end()) gameFiles.push_back(g->second); } }
+                addB(name, hash, outB.size(), deps, gameFiles); r.bundles++;
                 if (log) log(name + ": " + std::to_string(outB.size()) + " bytes"); }
             catch (const std::exception& e) { r.problems.push_back(name + ": " + e.what()); continue; }
             if (!miss.empty()) { std::string m; for (auto& x : miss) m += (m.empty() ? "" : ", ") + x; r.problems.push_back(name + ": no Android version of shader " + m); }
@@ -178,7 +198,8 @@ bool convertMod(const std::string& mod, const std::string& out, const ShaderInde
             writeText(out + "/FileRemap.json", s); makeDirs(out + "/sounds");
             for (auto& n : fv["ListFile"].a) { std::string nf = n["newFile"].str(); if (nf.empty()) continue; std::string src = findCI(findCI(mod, "Files"), nf); Bytes d;
                 if (src.empty() || !readFile(src, d)) { r.problems.push_back("sound file missing: " + nf); continue; }
-                std::string name = "criware/android/assets/streamingassets/" + lower(nf) + ".acb", h = u::md5hex(name); writeFile(out + "/sounds/" + h, d); addB(name, h, d.size()); r.sounds++; } }
+                std::string ln = lower(nf), ext = ".acb"; if (ln.size() > 4 && (ln.substr(ln.size() - 4) == ".acb" || ln.substr(ln.size() - 4) == ".awb")) { ext = ln.substr(ln.size() - 4); ln.resize(ln.size() - 4); }   // newFile may already carry its extension
+                std::string name = "criware/android/assets/streamingassets/" + ln + ext, h = u::md5hex(name); writeFile(out + "/sounds/" + h, d); addB(name, h, d.size()); r.sounds++; } }
     }
     for (const char* f : {"AssetRemap.json", "mod.json"}) { std::string p = findCI(mod, f); std::string s; if (!p.empty() && readText(p, s)) writeText(out + "/" + f, s); }
     if (!findCI(mod, "Assets").empty()) copyTree(findCI(mod, "Assets"), out + "/Assets");

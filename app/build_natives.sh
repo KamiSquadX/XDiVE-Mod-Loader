@@ -4,7 +4,7 @@
 #   libxdmod.so   the ARM64 mod library loaded into the game (ARM64 on every device; emulators translate it)
 #   libxdboot.so  x86_64 emulators only: loads libxdmod.so through Java so the emulator's ARM translation runs it
 set -e
-V=${1:-0.0.9alpha}
+V=${1:-0.1.7beta}
 H="$(cd "$(dirname "$0")" && pwd)"; R="$H/.."; N="$LOCALAPPDATA/Android/Sdk/ndk/27.0.12077973/toolchains/llvm/prebuilt/windows-x86_64/bin"; O="$R/build/natives"
 mkdir -p "$O/arm64" "$O/x86_64" "$H/android/app/src/main/jniLibs/arm64-v8a" "$H/android/app/src/main/jniLibs/x86_64"
 for a in aarch64 x86_64; do d=$([ $a = aarch64 ] && echo arm64 || echo x86_64)

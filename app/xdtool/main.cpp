@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
         if (cmd == "move" && pos.size() == 2) { return dev::moveData(pos[0], pos[1], say) ? (say("OK"), 0) : 4; }
         if (cmd == "start") { dev::Options o; std::string modsFile;
             for (size_t k = 0; k < pos.size(); k++) { const std::string& a = pos[k]; auto nx = [&]() { return k + 1 < pos.size() ? pos[++k] : std::string(); };
-                if (a == "--root") o.root = nx(); else if (a == "--pkg") o.pkg = nx(); else if (a == "--mods-file") modsFile = nx(); else if (a == "--lib") o.libDir = nx(); else if (a == "--self-lib") o.selfLibDir = nx(); else if (a == "--flag") o.flags.push_back(nx()); else if (a == "--no-launch") o.noLaunch = true; else if (a == "--status") o.status = nx();
+                if (a == "--root") o.root = nx(); else if (a == "--pkg") o.pkg = nx(); else if (a == "--mods-file") modsFile = nx(); else if (a == "--lib") o.libDir = nx(); else if (a == "--self-lib") o.selfLibDir = nx(); else if (a == "--flag") o.flags.push_back(nx()); else if (a == "--no-launch") o.noLaunch = true; else if (a == "--allow-missing") o.allowMissing = true; else if (a == "--status") o.status = nx();
                 else if (a == "--import-saves") { std::string l = nx(); size_t q = 0; while (q <= l.size()) { size_t e = l.find(',', q); if (e == std::string::npos) e = l.size(); if (e > q) o.importSlots.push_back(l.substr(q, e - q)); q = e + 1; } }
                 else if (a == "--steam-id") o.steamId = nx(); }
 #if defined(__aarch64__)

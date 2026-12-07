@@ -59,27 +59,39 @@ static Game findGame(const std::string& pkg) {
 
 // ------------------------------------------------------------------ mods
 static std::string lower(std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }
-static bool looksLikeMod(const std::string& d) { for (const char* f : {"mod.json", "tables", "texttables", "assetbundleconfig.json", "assetremap.json", "fileremap.json"}) if (!conv::findCI(d, f).empty()) return true; return false; }
+static bool looksLikeMod(const std::string& d) { for (const char* f : {"mod.json", "tables", "texttables", "assetbundleconfig.json", "assetremap.json", "fileremap.json", "bundles.json"}) if (!conv::findCI(d, f).empty()) return true; return false; }
 static void scanDir(const std::string& root, const std::string& rel, std::vector<std::string>& out, int depth) {
     std::string d = rel.empty() ? root : root + "/" + rel; if (depth > 5) return;
     if (!rel.empty() && looksLikeMod(d)) { out.push_back(rel); return; }
     for (auto& e : listDir(d)) if (isDir(d + "/" + e)) scanDir(root, rel.empty() ? e : rel + "/" + e, out, depth + 1);
 }
 std::vector<std::string> findMods(const std::string& root) { std::vector<std::string> r; scanDir(root + "/mods", "", r, 0); return r; }
+// Bundled mods: the app unpacks the collabs it ships with into cache/bundled/<collab>/ (out of the way of the player's mods folder).
+// Their ids are "@<collab>/<mod>"; cache/bundled/<collab>/collab.json gives the collab's name and whether its code is ported.
+// APK mods: mods already converted for Android (the loader's own output: bundles.json, bundles/, sounds/, Tables...),
+// put in apkmods/ by the player. Their ids are "apk:<folder>"; START installs them as they are, without converting.
+static bool isApk(const std::string& rel) { return rel.compare(0, 4, "apk:") == 0; }
+static std::string modDir(const std::string& root, const std::string& rel) { return rel.compare(0, 1, "@") == 0 ? root + "/cache/bundled/" + rel.substr(1) : isApk(rel) ? root + "/apkmods/" + rel.substr(4) : root + "/mods/" + rel; }
+static json::V collabInfo(const std::string& root, const std::string& rel) {
+    json::V v; if (rel.compare(0, 1, "@") != 0) return v; std::string g = rel.substr(1, rel.find('/') - 1), s; if (conv::readText(root + "/cache/bundled/" + g + "/collab.json", s)) json::parse(s, v); return v; }
 static void sigOf(const std::string& p, std::string& s) { struct stat st; if (stat(p.c_str(), &st)) return; if (S_ISDIR(st.st_mode)) { for (auto& e : listDir(p)) sigOf(p + "/" + e, s); } else s += p + ":" + std::to_string(st.st_size) + ":" + std::to_string((long long)st.st_mtime) + ";"; }
 static std::string modSig(const std::string& dir) { std::string s; sigOf(dir, s); for (size_t q; (q = s.find(dir)) != std::string::npos;) s.erase(q, dir.size());   // same result whatever path the folder is seen through
-    return u::md5hex(std::string(XD_TOOL_VERSION) + "|" + s); }
+    return u::md5hex(std::string("conv") + std::to_string(conv::kConverterVersion) + "|" + s); }   // the converter version, not the app version: an update reconverts only when the conversion changed
 static std::string safeName(const std::string& rel) { std::string o; for (char c : rel) o += (isalnum((unsigned char)c) || c == '-' || c == '_' || c == '.') ? c : '_'; return o; }
 static std::string jsonEsc(const std::string& s) { std::string o; for (char c : s) { if (c == '"' || c == '\\') { o += '\\'; o += c; } else if ((unsigned char)c < 0x20) o += ' '; else o += c; } return o; }
 
 std::string realPath(std::string p);
 std::string scanJson(const std::string& userRoot) {
-    std::string root = realPath(userRoot); makeDirs(root + "/mods"); std::string j = "["; bool first = true;
-    for (auto& rel : findMods(root)) { std::string d = root + "/mods/" + rel, name = rel.substr(rel.rfind('/') + 1), author, version, desc; std::string mj = conv::findCI(d, "mod.json"), s; json::V v;
+    std::string root = realPath(userRoot); makeDirs(root + "/mods"); makeDirs(root + "/apkmods"); std::string j = "["; bool first = true;
+    std::vector<std::string> all = findMods(root);
+    { std::vector<std::string> r; scanDir(root + "/apkmods", "", r, 0); for (auto& x : r) all.push_back("apk:" + x); }
+    for (auto& g : listDir(root + "/cache/bundled")) if (isDir(root + "/cache/bundled/" + g)) { std::vector<std::string> r; scanDir(root + "/cache/bundled/" + g, "", r, 0); for (auto& x : r) all.push_back("@" + g + "/" + x); }
+    for (auto& rel : all) { std::string d = modDir(root, rel), name = rel.substr(rel.rfind('/') + 1), author, version, desc; std::string mj = conv::findCI(d, "mod.json"), s; json::V v;
         if (!mj.empty() && conv::readText(mj, s) && json::parse(s, v)) { if (!v["Name"].str().empty()) name = v["Name"].str(); author = v["Author"].str(); version = v["Version"].str(); desc = v["Description"].str(); }
         bool code = false; for (auto& e : listDir(d)) if (lower(e).size() > 4 && lower(e).substr(lower(e).size() - 4) == ".dll") code = true;
-        std::string cache = root + "/cache/conv/" + safeName(rel), done; bool conv = conv::readText(cache + "/sig.txt", done) && done == modSig(d);
-        j += std::string(first ? "" : ",") + "{\"id\":\"" + jsonEsc(rel) + "\",\"name\":\"" + jsonEsc(name) + "\",\"author\":\"" + jsonEsc(author) + "\",\"version\":\"" + jsonEsc(version) + "\",\"description\":\"" + jsonEsc(desc) + "\",\"code\":" + (code ? "true" : "false") + ",\"converted\":" + (conv ? "true" : "false") + "}"; first = false; }
+        json::V ci = collabInfo(root, rel); if (ci["ported"].b) code = false;   // the collab's code is ported into the mod library
+        std::string cache = root + "/cache/conv/" + safeName(rel), done; bool conv = isApk(rel) || (conv::readText(cache + "/sig.txt", done) && done == modSig(d));
+        j += std::string(first ? "" : ",") + "{\"id\":\"" + jsonEsc(rel) + "\",\"name\":\"" + jsonEsc(name) + "\",\"author\":\"" + jsonEsc(author) + "\",\"version\":\"" + jsonEsc(version) + "\",\"description\":\"" + jsonEsc(desc) + "\",\"code\":" + (code ? "true" : "false") + ",\"converted\":" + (conv ? "true" : "false") + ",\"group\":\"" + jsonEsc(ci["name"].str()) + "\",\"bundled\":" + (rel.compare(0, 1, "@") == 0 ? "true" : "false") + ",\"apk\":" + (isApk(rel) ? "true" : "false") + "}"; first = false; }
     return j + "]";
 }
 
@@ -111,10 +123,11 @@ std::string dirsJson(const std::string& path) {
 }
 bool setupRoot(const std::string& userRoot) {
     std::string r = realPath(userRoot); bool ok = true;
-    for (const char* s : {"mods", "config", "saves", "logs"}) ok = makeDirs(r + "/" + s) && ok;
+    for (const char* s : {"mods", "apkmods", "config", "saves", "logs"}) ok = makeDirs(r + "/" + s) && ok;
     if (ok) conv::writeText(r + "/README.txt",
         "X DiVE Mod Loader folder\n\n"
         "mods/    put PC (Tangerine / BepInEx) mod folders here. BepInEx/mods/... layouts work as they are.\n"
+        "apkmods/ put mods already converted for Android here (made with this loader); they are installed as they are.\n"
         "config/  .cfg settings files for code mods (BepInEx/config on PC). Used by code mods that have an Android port.\n"
         "saves/   for Steam save import (coming in a later version).\n"
         "logs/    last-start.log, send this if starting with mods fails.\n"
@@ -253,7 +266,7 @@ static void importSteam(const Options& o, const std::string& root, const Game& g
     out("STEP Importing Steam saves");
     std::string prefs = g.dataDir + "/shared_prefs/" + g.pkg + ".v2.playerprefs.xml", xml;
     if (!conv::readText(prefs, xml) || xml.find("</map>") == std::string::npos) { out("PROBLEM Steam saves not imported: X DiVE has no save file on this device yet. Play it once, then press START again."); return; }
-    saves::Steam s = saves::readSteam(root + "/saves", o.steamId); if (!s.matched) { out("PROBLEM Steam saves not imported: " + s.error); return; }
+    saves::Steam s = saves::readSteam(root + "/saves", o.steamId); if (s.slots.empty()) { out("PROBLEM Steam saves not imported: " + s.error); return; }
     auto ak = androidKeys(root, xml);
     if (!ak.count("BRIEF")) { out("PROBLEM Steam saves not imported yet: X DiVE has to run once with this loader version first (it tells the loader its save names). Play, close X DiVE, then press START again."); return; }
     char ts[32]; time_t now = time(nullptr); strftime(ts, sizeof ts, "%Y%m%d-%H%M%S", localtime(&now));
@@ -273,6 +286,43 @@ static void importSteam(const Options& o, const std::string& root, const Game& g
 // ------------------------------------------------------------------ start
 static int pidOf(const std::string& pkg) { std::string p = sh("pidof " + pkg); return atoi(p.c_str()); }
 static std::string now() { char b[32]; time_t t = time(nullptr); strftime(b, sizeof b, "%H:%M:%S", localtime(&t)); return b; }
+
+// ------------------------------------------------------------------ saves that need switched-off mods
+// The mod library lists the characters (C) and weapons (W) each mod adds that the game itself lacks (xdmods/newids.txt,
+// kept here as cache/newids.txt). A save that owns or uses one of them while its mod is off stops X DiVE on its loading
+// screen, so START warns first, or with save protection keeps those mods on for this start.
+static void mergeNewIds(const std::string& root, const Game& g) {
+    std::map<std::string, std::set<std::string>> all; std::string t;
+    auto load = [&](const std::string& p, std::map<std::string, std::set<std::string>>& m) { std::string s; if (!conv::readText(p, s)) return; size_t a = 0;
+        while (a < s.size()) { size_t e = s.find('\n', a); if (e == std::string::npos) e = s.size(); std::string l = s.substr(a, e - a); a = e + 1; size_t sp = l.find(' '); if (sp != std::string::npos) m[l.substr(0, sp)].insert(l.substr(sp + 1)); } };
+    load(root + "/cache/newids.txt", all); std::map<std::string, std::set<std::string>> fresh; load(g.extDir + "/xdmods/newids.txt", fresh);
+    for (auto& kv : fresh) all[kv.first] = kv.second;   // what the mod library saw last time replaces older entries for those mods
+    std::string o; for (auto& kv : all) for (auto& e : kv.second) o += kv.first + " " + e + "\n"; conv::writeText(root + "/cache/newids.txt", o); }
+static std::set<std::string> savedIds(const Game& g, const char* key) {   // ids after "<key>": in every save slot of the game's PlayerPrefs
+    std::set<std::string> r; std::string xml; if (!conv::readText(g.dataDir + "/shared_prefs/" + g.pkg + ".v2.playerprefs.xml", xml)) return r;
+    std::string k = std::string("\"") + key + "\":";
+    for (auto& txt : saves::prefTexts(xml))
+        for (size_t q = 0; (q = txt.find(k, q)) != std::string::npos; q += k.size()) { size_t a = q + k.size(), e = a; while (e < txt.size() && isdigit((unsigned char)txt[e])) e++; if (e > a) r.insert(txt.substr(a, e - a)); }
+    return r; }
+// Returns the switched-off mods the saves need (ids), each once.
+static std::vector<std::string> modsSavesNeed(const std::string& root, const Game& g, const std::vector<std::string>& enabled) {
+    std::string s; conv::readText(root + "/cache/newids.txt", s); if (s.empty()) return {};
+    std::set<std::string> on; for (auto& e : enabled) on.insert(safeName(e));
+    std::vector<std::string> all = findMods(root);
+    { std::vector<std::string> r; scanDir(root + "/apkmods", "", r, 0); for (auto& x : r) all.push_back("apk:" + x); }
+    for (auto& gr : listDir(root + "/cache/bundled")) if (isDir(root + "/cache/bundled/" + gr)) { std::vector<std::string> r; scanDir(root + "/cache/bundled/" + gr, "", r, 0); for (auto& x : r) all.push_back("@" + gr + "/" + x); }
+    std::map<std::string, std::string> rel; for (auto& a : all) rel[safeName(a)] = a;
+    std::map<std::string, std::vector<std::string>> offIds; std::set<std::string> onIds;   // "C 71" -> switched-off mods adding it; ids an enabled mod adds
+    size_t a = 0; while (a < s.size()) { size_t e = s.find('\n', a); if (e == std::string::npos) e = s.size(); std::string l = s.substr(a, e - a); a = e + 1; size_t sp = l.find(' '); if (sp == std::string::npos) continue;
+        std::string m = l.substr(0, sp), id = l.substr(sp + 1); if (on.count(m)) onIds.insert(id); else if (rel.count(m)) offIds[id].push_back(rel[m]); }
+    std::set<std::string> chars = savedIds(g, "$ba"), cur = savedIds(g, "$b"), weapons = savedIds(g, "$fa"); chars.insert(cur.begin(), cur.end());
+    std::vector<std::string> need; std::set<std::string> seen;
+    for (auto& kv : offIds) { if (onIds.count(kv.first)) continue; std::string n = kv.first.substr(2); bool used = kv.first[0] == 'C' ? chars.count(n) > 0 : weapons.count(n) > 0;
+        if (used) for (auto& r : kv.second) if (seen.insert(r).second) need.push_back(r); }
+    return need; }
+static std::string modName(const std::string& root, const std::string& rel) { std::string d = modDir(root, rel), mj = conv::findCI(d, "mod.json"), s; json::V v;
+    if (!mj.empty() && conv::readText(mj, s) && json::parse(s, v) && !v["Name"].str().empty()) return v["Name"].str(); return rel.substr(rel.rfind('/') + 1); }
+
 static FILE *g_log, *g_status;
 int start(const Options& o, Out cb) {
     std::string root = realPath(o.root); setupRoot(o.root); makeDirs(root + "/cache");
@@ -291,16 +341,26 @@ int start(const Options& o, Out cb) {
     std::string idxPath = root + "/cache/shaders.idx", idxSig, want; struct stat st; if (stat((g.apkDir + "/base.apk").c_str(), &st) == 0) want = std::to_string(st.st_size) + ":" + std::to_string((long long)st.st_mtime);
     conv::ShaderIndex idx; conv::readText(idxPath + ".sig", idxSig);
     std::vector<std::string> enabled = o.mods;
+    mergeNewIds(root, g);
+    if (auto need = modsSavesNeed(root, g, enabled); !need.empty()) {
+        bool protect = std::find(o.flags.begin(), o.flags.end(), "SAVEPROTECT") != o.flags.end();
+        std::string names; for (auto& r : need) names += (names.empty() ? "" : ", ") + modName(root, r);
+        if (protect) { for (auto& r : need) { enabled.push_back(r); out("KEPT " + r); } out("INFO save protection: kept on for this start, because your saves use their characters or weapons: " + names); }
+        else if (!o.allowMissing) { for (auto& r : need) out("MISSING " + r + "\t" + modName(root, r));
+            out("ERROR Your saves use characters or weapons from mods that are switched off: " + names + ". X DiVE would stop on its loading screen. Turn those mods back on, or start anyway."); return 4; }
+        else out("PROBLEM started without mods your saves use: " + names); }
     if (!enabled.empty()) {
         if (idxSig != want || !idx.load(idxPath)) { out("STEP Reading the game's shaders (first run after install or update)"); if (!idx.build(stock, [](const std::string& s) { out("INFO " + s); })) { out("ERROR no shaders were found in the game's data"); return 3; } idx.save(idxPath); conv::writeText(idxPath + ".sig", want); }
     }
     // convert changed mods
-    std::vector<std::string> convDirs, modDirs; int i = 0;
-    for (auto& rel : enabled) { i++; std::string d = root + "/mods/" + rel; if (!isDir(d)) { out("PROBLEM mod folder missing: " + rel); continue; }
-        std::string cache = root + "/cache/conv/" + safeName(rel), sig = modSig(d), have; modDirs.push_back(d); convDirs.push_back(cache);
+    std::vector<std::string> convDirs, modDirs, convIds; int i = 0;
+    for (auto& rel : enabled) { i++; std::string d = modDir(root, rel); if (!isDir(d)) { out("PROBLEM mod folder missing: " + rel); continue; }
+        if (isApk(rel)) { out("PROGRESS " + std::to_string(i) + " " + std::to_string(enabled.size()) + " " + rel + " (made for Android)"); modDirs.push_back(d); convDirs.push_back(d); convIds.push_back(rel); continue; }
+        std::string cache = root + "/cache/conv/" + safeName(rel), sig = modSig(d), have; modDirs.push_back(d); convDirs.push_back(cache); convIds.push_back(rel);
         if (conv::readText(cache + "/sig.txt", have) && have == sig) { out("PROGRESS " + std::to_string(i) + " " + std::to_string(enabled.size()) + " " + rel + " (already converted)"); continue; }
         out("STEP Converting " + rel); out("PROGRESS " + std::to_string(i) + " " + std::to_string(enabled.size()) + " " + rel); removeTree(cache);
         conv::Result r; conv::convertMod(d, cache, idx, r, [](const std::string& s) { out("INFO " + s); });
+        if (collabInfo(root, rel)["ported"].b) r.problems.erase(std::remove_if(r.problems.begin(), r.problems.end(), [](const std::string& p) { return p.find("needs an Android port") != std::string::npos; }), r.problems.end());
         for (auto& p : r.problems) out("PROBLEM " + rel + ": " + p);
         conv::writeText(cache + "/problems.txt", [&] { std::string s; for (auto& p : r.problems) s += p + "\n"; return s; }()); conv::writeText(cache + "/sig.txt", sig); }
     // icons and other images for the whole set
@@ -308,6 +368,7 @@ int start(const Options& o, Out cb) {
         if (!isDir(sprites + "/bundles") || conv::findCI(sprites, "bundles.json").empty()) { out("STEP Adding mod icons to the game's image sets"); removeTree(root + "/cache/sprites"); conv::Result r; conv::buildSprites(modDirs, stock, sprites, r, [](const std::string& s) { out("INFO " + s); }); for (auto& p : r.problems) out("PROBLEM " + p); } }
     // save names recorded by the mod library last time (the folder is rebuilt below)
     { std::string k; if (conv::readText(g.extDir + "/xdmods/savekeys.txt", k) && k.find("BRIEF ") != std::string::npos) conv::writeText(root + "/cache/savekeys.txt", k); }
+    { std::string gl; if (conv::readText(g.extDir + "/xdmods/game.log", gl) && !gl.empty()) conv::writeText(root + "/logs/last-game.log", gl); }   // the last game session's mod log
     if (!o.importSlots.empty()) importSteam(o, root, g);
     // install
     out("STEP Installing into the game"); std::string xm = g.extDir + "/xdmods", inst; std::set<std::string> old;
@@ -323,7 +384,7 @@ int start(const Options& o, Out cb) {
         for (auto& b : listDir(from + "/bundles")) { std::string dst = g.packDir + "/" + b; if (place(from + "/bundles/" + b, dst, g.uid, g.uid, 0600, g.packCtx)) { list += dst + "\n"; files++; } else out("PROBLEM could not copy a bundle into the game: " + b); }
         for (auto& s : listDir(from + "/sounds")) { std::string dst = g.extDir + "/" + s; if (place(from + "/sounds/" + s, dst, g.uid, g.extGid, 0660, g.extCtx)) { list += dst + "\n"; files++; } }
         enabledTxt += id + "\n"; };
-    for (size_t k = 0; k < convDirs.size(); k++) installMod(convDirs[k], safeName(enabled[k]));
+    for (size_t k = 0; k < convDirs.size(); k++) installMod(convDirs[k], safeName(convIds[k]));
     if (!sprites.empty() && isDir(sprites + "/replace")) { int rep = 0;
         for (auto& m : listDir(sprites + "/replace")) { std::string target = findPackFile(g.dataDir + "/files/assetpacks", m); if (target.empty()) { out("PROBLEM game file not found for an image set: " + m); continue; }
             std::string backup = bk + "/" + m; Bytes ob; if (!conv::readFile(backup, ob)) { if (!conv::readFile(target, ob) || !conv::writeFile(backup, ob)) { out("PROBLEM could not back up a game file: " + m); continue; } }

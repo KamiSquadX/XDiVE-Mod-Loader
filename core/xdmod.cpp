@@ -15,6 +15,9 @@
 #include <cstring>
 #include <cstdint>
 #include <map>
+#include <set>
+#include <mutex>
+#include <time.h>
 #include <string>
 #include <vector>
 #include "../loader/json.h"
@@ -22,7 +25,13 @@
 #ifndef XD_VERSION
 #define XD_VERSION "0.0.1alpha"
 #endif
-static void L(const char* f, ...) { va_list a; va_start(a, f); __android_log_vprint(ANDROID_LOG_INFO, "XDMod", f, a); va_end(a); }
+// every line also goes to xdmods/game.log (logcat drops old lines quickly; START copies it to logs/last-game.log)
+static void L(const char* f, ...) {
+    va_list a; va_start(a, f); char b[1024]; vsnprintf(b, sizeof b, f, a); va_end(a); __android_log_write(ANDROID_LOG_INFO, "XDMod", b);
+    static std::mutex mx; static FILE* lf = nullptr; static bool tried = false; static long bytes = 0; std::lock_guard<std::mutex> lk(mx);
+    if (!tried) { tried = true; lf = fopen("/storage/emulated/0/Android/data/jp.co.capcom.rxdoff/files/xdmods/game.log", "w"); }
+    if (lf && bytes < 4 << 20) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); struct tm tm; localtime_r(&ts.tv_sec, &tm);
+        bytes += fprintf(lf, "%02d:%02d:%02d.%03ld %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec, ts.tv_nsec / 1000000, b); fflush(lf); } }
 struct Obj; struct Klass; struct Method; struct Image; struct Domain; struct Assembly; struct Thread;
 #define API(X) \
  X(Domain*, il2cpp_domain_get, ()) X(const Assembly**, il2cpp_domain_get_assemblies, (const Domain*, size_t*)) \
@@ -30,7 +39,7 @@ struct Obj; struct Klass; struct Method; struct Image; struct Domain; struct Ass
  X(const Method*, il2cpp_class_get_method_from_name, (Klass*, const char*, int)) X(Klass*, il2cpp_class_get_parent, (Klass*)) \
  X(Klass*, il2cpp_object_get_class, (Obj*)) X(const char*, il2cpp_class_get_name, (Klass*)) X(Obj*, il2cpp_object_new, (Klass*)) \
  X(Obj*, il2cpp_string_new, (const char*)) X(void*, il2cpp_object_unbox, (Obj*)) X(Obj*, il2cpp_runtime_invoke, (const Method*, void*, void**, Obj**)) \
- X(void*, il2cpp_class_get_field_from_name, (Klass*, const char*)) X(void, il2cpp_field_static_get_value, (void*, void*)) X(void, il2cpp_field_get_value, (Obj*, void*, void*)) X(uint16_t*, il2cpp_string_chars, (Obj*)) X(int32_t, il2cpp_string_length, (Obj*)) X(Obj*, il2cpp_array_new, (Klass*, uintptr_t)) X(const char*, il2cpp_class_get_namespace, (Klass*)) X(const Method*, il2cpp_class_get_methods, (Klass*, void**)) X(const char*, il2cpp_method_get_name, (const Method*)) X(uint32_t, il2cpp_method_get_param_count, (const Method*)) X(const void*, il2cpp_method_get_param, (const Method*, uint32_t)) X(char*, il2cpp_type_get_name, (const void*)) X(Klass*, il2cpp_class_get_nested_types, (Klass*, void**)) X(void, il2cpp_gc_wbarrier_set_field, (Obj*, void**, void*)) X(void, il2cpp_field_set_value, (Obj*, void*, void*)) X(const void*, il2cpp_class_get_type, (Klass*)) X(Obj*, il2cpp_type_get_object, (const void*)) X(void, il2cpp_runtime_class_init, (Klass*)) X(Obj*, il2cpp_method_get_object, (const Method*, Klass*)) X(const Method*, il2cpp_method_get_from_reflection, (Obj*)) X(Thread*, il2cpp_thread_attach, (Domain*)) X(void, il2cpp_thread_detach, (Thread*))
+ X(void*, il2cpp_class_get_field_from_name, (Klass*, const char*)) X(void, il2cpp_field_static_get_value, (void*, void*)) X(void, il2cpp_field_get_value, (Obj*, void*, void*)) X(uint16_t*, il2cpp_string_chars, (Obj*)) X(int32_t, il2cpp_string_length, (Obj*)) X(Obj*, il2cpp_array_new, (Klass*, uintptr_t)) X(const char*, il2cpp_class_get_namespace, (Klass*)) X(const Method*, il2cpp_class_get_methods, (Klass*, void**)) X(const char*, il2cpp_method_get_name, (const Method*)) X(uint32_t, il2cpp_method_get_param_count, (const Method*)) X(const void*, il2cpp_method_get_param, (const Method*, uint32_t)) X(char*, il2cpp_type_get_name, (const void*)) X(Klass*, il2cpp_class_get_nested_types, (Klass*, void**)) X(void, il2cpp_gc_wbarrier_set_field, (Obj*, void**, void*)) X(void, il2cpp_field_set_value, (Obj*, void*, void*)) X(const void*, il2cpp_class_get_type, (Klass*)) X(Obj*, il2cpp_type_get_object, (const void*)) X(void, il2cpp_runtime_class_init, (Klass*)) X(Obj*, il2cpp_method_get_object, (const Method*, Klass*)) X(const Method*, il2cpp_method_get_from_reflection, (Obj*)) X(Thread*, il2cpp_thread_attach, (Domain*)) X(void, il2cpp_thread_detach, (Thread*))  X(const void*, il2cpp_field_get_type, (void*)) X(Klass*, il2cpp_class_from_type, (const void*)) X(void*, il2cpp_gchandle_new, (Obj*, bool)) X(void, il2cpp_gchandle_free, (void*))  X(uint32_t, il2cpp_method_get_flags, (const Method*, uint32_t*)) X(Klass*, il2cpp_method_get_class, (const Method*)) X(bool, il2cpp_method_is_generic, (const Method*))
 #define X(r, n, a) static r(*n) a;
 API(X)
 #undef X
@@ -63,6 +72,24 @@ static Obj* row(Klass* k, const json::V& v) {
 }
 static void* ffind(Klass*, const char*);
 static Obj* fget(Obj*, const char*);
+// Characters and weapons a mod adds that the game does not have (rows new to the game's table), written to xdmods/newids.txt
+// as "<mod folder> C|W <id>". The loader keeps this list, so START can tell when a save uses a character or weapon whose
+// mod is switched off (the game then stops on its loading screen).
+static std::map<std::string, std::set<std::string>> g_newIds; static std::set<std::string> g_newIdsSeen;
+static void writeNewIds() { std::string o; for (auto& m : g_newIds) for (auto& e : m.second) o += m.first + " " + e + "\n";
+    FILE* f = fopen(ROOT "/newids.txt", "w"); if (f) { fputs(o.c_str(), f); fclose(f); } }
+// Mods made for the online game (like the Street Fighter collab) sell their characters and cards in its old shop sheets,
+// which X DiVE Offline never shows. Their rows move to the Offline home shop, where the other collabs sell theirs
+// (same coin, same price): characters to HOMETOP_CHARACTER, cards to HOMETOP_CARD, packs and the rest to HOMETOP_ITEM.
+static void shopToHome(json::V& r, const std::string& modDir) {
+    json::V* sheet = nullptr; json::V* mainT = nullptr; json::V* subT = nullptr;
+    for (auto& kv : r.o) { if (kv.first == "w_SHEET_NAME") sheet = &kv.second; else if (kv.first == "n_MAIN_TYPE") mainT = &kv.second; else if (kv.first == "n_SUB_TYPE") subT = &kv.second; }
+    if (!sheet || !mainT || !subT || sheet->t != json::STR || sheet->s.compare(0, 11, "SHOP_SHEET_") != 0) return;
+    int m = (int)mainT->num(); const char* to; int sub;
+    if (m == 101) { to = "HOMETOP_CHARACTER"; sub = 1; } else if (m == 103) { to = "HOMETOP_CARD"; sub = 3; } else { to = "HOMETOP_ITEM"; sub = 2; }
+    static std::set<std::string> told; if (told.insert(modDir).second) L("shop: %s sells in the online shop (%s); moved to the home shop", modDir.c_str(), sheet->s.c_str());
+    sheet->s = to; mainT->t = json::NUM; mainT->n = 8; subT->t = json::NUM; subT->n = sub;
+}
 static void table(const char* mgr, const std::string& file, const std::string& name, bool text, bool dry) {
     Klass* mk = cls(mgr); Klass* rk = cls(text ? "LOCALIZATION_TABLE" : name.c_str());
     if (!mk || !rk) { L("%s: class missing", name.c_str()); return; }
@@ -75,20 +102,28 @@ static void table(const char* mgr, const std::string& file, const std::string& n
     // general text is copied into LocalizationManager at startup
     Obj* lm = nullptr; Obj* lmDict = nullptr; const Method* lmText = nullptr; if (text && name == "LOCALIZATION_TABLE" && !dry) { Klass* lk = cls("LocalizationManager"); void* f = lk ? ffind(lk, "_instance") : nullptr; if (f) il2cpp_field_static_get_value(f, &lm); lmText = find(lk, "GetText", 1); if (lm) lmDict = fget(lm, "localizationDict"); if (!lmDict || !lmText) lm = nullptr; L("text cache: %s", lm ? "found" : "not found"); }
     int before = count(d), exist = 0, added = 0;
+    const char* kind = name == "CHARACTER_TABLE" ? "C" : name == "WEAPON_TABLE" ? "W" : nullptr; bool record = kind && g_newIdsSeen.insert(file).second; bool newIds = false;
+    std::string modDir = file.compare(0, strlen(ROOT) + 1, ROOT "/") == 0 ? file.substr(strlen(ROOT) + 1, file.find('/', strlen(ROOT) + 1) - strlen(ROOT) - 1) : std::string();
     for (auto& r : v.o[0].second.a) {
         int32_t id = (int32_t)r["n_ID"].num(); void* key = text ? (void*)il2cpp_string_new(r["w_KEY"].str().c_str()) : (void*)&id;
-        void* ka[1] = {key}; Obj* h = call(has, d, ka, "ContainsKey"); if (h && *(bool*)il2cpp_object_unbox(h)) exist++;
+        void* ka[1] = {key}; Obj* h = call(has, d, ka, "ContainsKey"); bool there = h && *(bool*)il2cpp_object_unbox(h); if (there) exist++;
+        if (record && !there && !modDir.empty()) { g_newIds[modDir].insert(std::string(kind) + " " + std::to_string(id)); newIds = true; }
         if (dry) continue;
+        if (name == "SHOP_TABLE") shopToHome(r, modDir);
         Obj* ro = row(rk, r); void* a[2] = {key, ro}; call(set, d, a, "set_Item"); added++;
         if (d2) call(find(il2cpp_object_get_class(d2), "set_Item", 2), d2, a, "set_Item2");
         if (lm) { void* ga[1] = {ro}; Obj* txt = call(lmText, lm, ga, "GetText"); if (txt) { void* la[2] = {key, txt}; call(find(il2cpp_object_get_class(lmDict), "set_Item", 2), lmDict, la, "text cache"); } }
     }
+    if (newIds) writeNewIds();
     if (d2) L("%s: merged copy now %d", name.c_str(), count(d2));
     L("%s: %d rows in game, mod has %zu (%d already exist)%s, now %d", name.c_str(), before, v.o[0].second.a.size(), exist, dry ? " [read-only]" : "", count(d));
 }
 static void* ffind(Klass* k, const char* n) { for (; k; k = il2cpp_class_get_parent(k)) if (void* f = il2cpp_class_get_field_from_name(k, n)) return f; return nullptr; }
 static std::string str(Obj* s) { std::string o; if (s) { uint16_t* c = il2cpp_string_chars(s); for (int i = 0, n = il2cpp_string_length(s); i < n; i++) json::utf8(o, c[i]); } return o; }
 static Obj* fget(Obj* o, const char* n) { void* f = ffind(il2cpp_object_get_class(o), n); Obj* v = nullptr; if (f) il2cpp_field_get_value(o, f, &v); else L("no field %s", n); return v; }
+// bundle name -> bundles it needs (from the mod's AssetBundleConfig.json). The game only knows its own bundles' dependencies,
+// so without this a mod effect that uses the game's materials loads without them and draws magenta.
+static std::map<std::string, std::vector<std::string>> g_deps;
 static void bundles(const std::string& file, bool dry) {
     std::string s; json::V v; if (!slurp(file, s)) return; if (!json::parse(s, v)) { L("bad %s", file.c_str()); return; }
     Klass* mk = cls("AssetsBundleManager"); Klass* ik = cls("AssetbundleId"); if (!mk || !ik) { L("bundle classes missing"); return; }
@@ -109,38 +144,79 @@ static void bundles(const std::string& file, bool dry) {
         void* a[5] = {name, il2cpp_string_new(b["hash"].str().c_str()), &crc, &size, il2cpp_string_new("package1")}; call(ctor, id, a, "AssetbundleId");
         void* ka[1] = {il2cpp_array_new(bk, 1)}; call(find(ik, "set_Keys", 1), id, ka, "set_Keys"); // key {0}: file is stored plain
         void* sa[2] = {name, id}; call(find(dk, "set_Item", 2), d, sa, "dictBundleID"); added++;
+        std::vector<std::string> ds; for (auto& x : b["deps"].a) ds.push_back(x.str());
+        if (!b["depFiles"].a.empty()) {   // the game's files a mod bundle needs (worked out by the converter): their bundle names, from the game's list
+            static std::map<std::string, std::string> byHash; if (byHash.empty()) { Obj* en = nullptr; for (const char* fn : {"_entries", "entries"}) { void* ff = ffind(dk, fn); if (ff) { il2cpp_field_get_value(d, ff, &en); break; } }
+                if (en) for (int i = 0, c = (int)*(uintptr_t*)((char*)en + 0x18); i < c; i++) { char* e = (char*)en + 0x20 + i * 24; Obj* k = *(Obj**)(e + 8); Obj* val = *(Obj**)(e + 16); if (k && val) byHash[str(fget(val, "hash"))] = str(k); } }
+            for (auto& x : b["depFiles"].a) { auto it = byHash.find(x.str()); if (it != byHash.end()) ds.push_back(it->second); } }
+        if (!ds.empty()) g_deps[b["name"].str()] = ds;
     }
     L("bundles: added %d of %zu, now %d", added, v["bundles"].a.size(), count(d));
 }
 // ---- one-instruction override (only when xdmods/HOOK exists)
 #include <sys/mman.h>
-static uint8_t* g_island; static size_t g_used;
+#include <link.h>
+#include <dlfcn.h>
+// The jumps a hook needs live in an "island" within branch range (+-128 MB) of the hooked code. First choice: the unused
+// tail of the game library's own code segment (the rest of its last page), which is always in range. Only if that is too
+// small: fresh memory mapped near the code, which can fail when the address space around the library is full (seen on the
+// AYN Thor: no hook, no mods, and X DiVE stuck at 100% on a save that uses mod characters).
+static uint8_t* g_island; static size_t g_used, g_islandSize; static bool g_islandInLib;
+static bool caveFor(uintptr_t t) {
+    Dl_info di; if (!dladdr((void*)t, &di) || !di.dli_fbase) return false;
+    struct Q { uintptr_t base, t, start = 0, end = 0; } q{(uintptr_t)di.dli_fbase, t};
+    dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) -> int { Q* q = (Q*)data; if ((uintptr_t)info->dlpi_addr != q->base) return 0;
+        for (int i = 0; i < info->dlpi_phnum; i++) { const ElfW(Phdr)& ph = info->dlpi_phdr[i]; if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_X)) continue;
+            uintptr_t a = q->base + ph.p_vaddr, e = a + ph.p_memsz; if (q->t < a || q->t >= e) continue;
+            uintptr_t pg = (uintptr_t)getpagesize(); q->start = (e + 15) & ~(uintptr_t)15; q->end = (e + pg - 1) & ~(pg - 1); }
+        return 1; }, &q);
+    if (q.end < q.start + 256) return false;
+    g_island = (uint8_t*)q.start; g_islandSize = q.end - q.start; g_islandInLib = true; g_used = 0; return true; }
+static bool islandWrite(const std::function<void()>& w) {   // the library's own pages are read+execute: open them briefly
+    if (!g_islandInLib) { w(); return true; }
+    uintptr_t pg = (uintptr_t)getpagesize(), a = (uintptr_t)g_island & ~(pg - 1), e = ((uintptr_t)g_island + g_islandSize + pg - 1) & ~(pg - 1);
+    if (mprotect((void*)a, e - a, PROT_READ | PROT_WRITE | PROT_EXEC)) return false; w(); mprotect((void*)a, e - a, PROT_READ | PROT_EXEC); return true; }
 static bool hook(void* tgt, void* repl, void** orig, const char* name) {
     uintptr_t t = (uintptr_t)tgt; if (!t) { L("hook %s: no address", name); return false; }
+    if (!g_island && caveFor(t)) L("hooks: %zu bytes free at the end of the game's code", g_islandSize);
+    if (g_island && (g_used + 48 > g_islandSize || (int64_t)((uintptr_t)g_island - t) >= 0x7000000 || (int64_t)((uintptr_t)g_island - t) <= -0x7000000)) { g_island = nullptr; g_islandInLib = false; }   // full or out of range: map one
     for (int64_t d = 0x10000; !g_island && d < 0x7000000; d += 0x10000) for (int s = -1; s <= 1 && !g_island; s += 2) {
         void* p = mmap((void*)((t & ~0xFFFFull) + s * d), 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) continue; int64_t far = (int64_t)((uintptr_t)p - t); if (far < 0x7000000 && far > -0x7000000) g_island = (uint8_t*)p; else munmap(p, 0x4000); }
+        if (p == MAP_FAILED) continue; int64_t far = (int64_t)((uintptr_t)p - t); if (far < 0x7000000 && far > -0x7000000) { g_island = (uint8_t*)p; g_islandSize = 0x4000; g_used = 0; } else munmap(p, 0x4000); }
     if (!g_island) { L("hook %s: no memory near target", name); return false; }
     uint32_t ins = *(uint32_t*)t; L("hook %s: target %lx first instruction %08x", name, (long)t, ins);
     bool pc = (ins & 0x1F000000) == 0x10000000 || (ins & 0x7C000000) == 0x14000000 || (ins & 0xFE000000) == 0x54000000 || (ins & 0x7E000000) == 0x34000000 || (ins & 0x7E000000) == 0x36000000 || (ins & 0x3B000000) == 0x18000000;
     if (pc) { L("hook %s: first instruction cannot be moved", name); return false; }
     auto emit = [](uint32_t* w, uintptr_t d) { w[0] = 0x58000051; w[1] = 0xD61F0220; __builtin_memcpy(w + 2, &d, 8); };
-    uint32_t* j = (uint32_t*)(g_island + g_used); uint32_t* tr = j + 4; g_used += 48; emit(j, (uintptr_t)repl); tr[0] = ins; tr[1] = 0xD503201F; emit(tr + 2, t + 4); *orig = tr;
-    __builtin___clear_cache((char*)j, (char*)j + 48);
+    uint32_t* j = (uint32_t*)(g_island + g_used); uint32_t* tr = j + 4;
+    if (!islandWrite([&] { emit(j, (uintptr_t)repl); tr[0] = ins; tr[1] = 0xD503201F; emit(tr + 2, t + 4); })) { L("hook %s: island not writable", name); return false; }
+    g_used += 48; *orig = tr; __builtin___clear_cache((char*)j, (char*)j + 48);
     uintptr_t pg = t & ~0xFFFull; if (mprotect((void*)pg, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC)) { L("hook %s: page not writable", name); return false; }
     *(volatile uint32_t*)t = 0x14000000 | ((uint32_t)(((int64_t)((uintptr_t)j - t)) >> 2) & 0x3FFFFFF); __builtin___clear_cache((char*)t, (char*)t + 4);
     mprotect((void*)pg, 0x1000, PROT_READ | PROT_EXEC); L("hook %s: installed", name); return true;
 }
-#include "iris.inc"
-static bool g_irisOn;
+#include "port.inc"
+#include "mhr.inc"
+#include "dmc.inc"
+#include "sfv.inc"
+// AssetsBundleManager.OnStartLoadSingleAsset: before a mod bundle loads, start loading the bundles it depends on (as Tangerine does on PC)
+static Obj* (*o_LoadOne)(Obj*, Obj*, int, const Method*);
+static Obj* h_LoadOne(Obj* self, Obj* name, int keep, const Method* m) {
+    if (name && !g_deps.empty()) { auto it = g_deps.find(str(name));
+        if (it != g_deps.end()) { static std::set<std::string> told; if (told.insert(it->first).second) L("bundle %s: loading %zu dependencies", it->first.c_str(), it->second.size());
+            try { static const Method* sc = M(K("UnityEngine.MonoBehaviour"), "StartCoroutine", 1, "IEnumerator");
+                for (auto& d : it->second) { Obj* co = o_LoadOne(self, il2cpp_string_new(d.c_str()), 1, m); if (co && sc) invk(sc, self, "StartCoroutine", co); } }
+            catch (...) { L("bundle %s: dependencies could not be loaded", it->first.c_str()); } } }
+    return o_LoadOne(self, name, keep, m); }
+static bool g_portsOn;
 static std::vector<std::string> g_weaponAcb;
 static void preloadSounds() { // main thread only: the game's own loader for sound banks it has no list entry for
     Klass* k = cls("AudioManager"); if (!k || g_weaponAcb.empty()) return; void* f = ffind(k, "_instance"); Obj* am = nullptr; if (f) il2cpp_field_static_get_value(f, &am); if (!am) { L("audio manager not ready"); return; }
-    const Method* pm = pick(k, "PreloadAtomSource", 2, 1, "Callback"); if (!pm) { L("no PreloadAtomSource(string, callback)"); return; }
+    const Method* pm = M(k, "PreloadAtomSource", 2, ",Callback"); if (!pm) { L("no PreloadAtomSource(string, callback)"); return; }
     for (auto& n : g_weaponAcb) { void* ea[1] = {il2cpp_string_new(n.c_str())}; Obj* has = call(find(k, "IsAtomSourceExist", 1), am, ea, "IsAtomSourceExist"); if (has && *(bool*)il2cpp_object_unbox(has)) continue; void* pa[2] = {il2cpp_string_new(n.c_str()), nullptr}; call(pm, am, pa, n.c_str()); L("sound bank requested: %s", n.c_str()); }
 }
 static Obj* (*o_Factory)(int, int, const Method*);
-static Obj* h_Factory(int character, int sub, const Method* m) { L("controller lookup: character %d sub %d", character, sub); preloadSounds(); if (g_irisOn && character == g_irisId) { g_pending = true; return irisType(); } g_pending = false; return o_Factory(character, sub, m); }
+static Obj* h_Factory(int character, int sub, const Method* m) { L("controller lookup: character %d sub %d", character, sub); preloadSounds(); if (g_portsOn && defById(character)) { g_pendingChar = character; return donorType(); } g_pendingChar = 0; return o_Factory(character, sub, m); }
 
 // ---------------------------------------------------------------- frame rate
 // The game's settings show a third FPS choice only on ROG phones (DeviceHelper.IsROGPhone gives the rate to offer).
@@ -200,7 +276,7 @@ static bool bundlesPresent() {
     if (g_bundleSentinel.empty()) return true; Klass* mk = cls("AssetsBundleManager"); void* f = mk ? ffind(mk, "_instance") : nullptr; Obj* mgr = nullptr; if (f) il2cpp_field_static_get_value(f, &mgr); if (!mgr) return true;
     Obj* d = fget(mgr, "dictBundleID"); if (!d) return true; void* ka[1] = {il2cpp_string_new(g_bundleSentinel.c_str())}; Obj* h = call(find(il2cpp_object_get_class(d), "ContainsKey", 1), d, ka, "ContainsKey"); return h && *(bool*)il2cpp_object_unbox(h);
 }
-static bool g_irisWanted;
+static bool g_mhrWanted, g_dmcWanted, g_sfvWanted;
 static bool g_ready, g_first = true, g_busy; static int g_frames;
 static void tick() {
     int fixed = 0;
@@ -209,15 +285,19 @@ static void tick() {
     for (auto& w : g_watch) { if (!ready && !initialized(w.mgr.c_str(), w.name)) continue; if (w.dict && present(w)) continue; pickSentinel(w); if (!w.dict) continue; table(w.mgr.c_str(), w.file, w.name, w.text, false); fixed++; if (w.name == "WEAPON_TABLE") weapons = true; }
     if (weapons) sortWeapons();
     if (fixed && !g_first) L("tables were reloaded: %d mod tables added again", fixed);
-    if (g_first && (g_irisWanted || !g_weaponAcb.empty())) {
-        if (g_irisWanted) { g_irisOn = irisInit(); L("iris: %s", g_irisOn ? "ready" : "NOT ready"); }
+    if (g_first && (g_mhrWanted || g_dmcWanted || g_sfvWanted || !g_weaponAcb.empty())) {
+        if (g_mhrWanted || g_dmcWanted || g_sfvWanted) { if (g_mhrWanted) mhrRegister(); if (g_dmcWanted) dmcRegister(); if (g_sfvWanted) sfvRegister(); g_portsOn = portsInit(); if (g_portsOn && g_mhrWanted) mhrInit(); if (g_portsOn && g_sfvWanted) sfvInit();
+            if (g_sfvWanted) L("Street Fighter collab characters: %s", g_portsOn ? "ready" : "NOT ready");
+            if (g_mhrWanted) L("Monster Hunter collab characters: %s", g_portsOn ? "ready" : "NOT ready"); if (g_dmcWanted) L("Devil May Cry collab characters: %s", g_portsOn ? "ready" : "NOT ready"); }
         auto fm = find(cls("CharacterControlFactory"), "GetCharacterControlType", 2); if (fm) hook(*(void**)fm, (void*)h_Factory, (void**)&o_Factory, "GetCharacterControlType"); }
+    if (g_first && !g_deps.empty()) { auto lm = find(cls("AssetsBundleManager"), "OnStartLoadSingleAsset", 2);
+        if (lm) hook(*(void**)lm, (void*)h_LoadOne, (void**)&o_LoadOne, "AssetsBundleManager.OnStartLoadSingleAsset"); else L("bundle dependencies: OnStartLoadSingleAsset missing"); }
     if (g_fps) logTarget();
     saveKeys();
     if (g_first) L("mods loaded"); g_first = false;
 }
 static void (*o_Update)(Obj*, const Method*);
-static void h_Update(Obj* self, const Method* m) { o_Update(self, m); if (!g_ready || g_busy || ++g_frames % 30) return; g_busy = true; tick(); g_busy = false; }
+static void h_Update(Obj* self, const Method* m) { o_Update(self, m); if (g_portsOn && g_ready && !g_busy) { g_busy = true; portTick(); g_busy = false; } if (!g_ready || g_busy || ++g_frames % 30) return; g_busy = true; tick(); g_busy = false; }
 
 static void* run(void*) {
     L("X DiVE Mod Loader %s", XD_VERSION);
@@ -239,14 +319,16 @@ static void* run(void*) {
         std::string base = std::string(ROOT "/") + m; L("mod %s", m.c_str());
         g_bundleFiles.push_back(base + "/bundles.json");
         { std::string bj; json::V bv; if (g_bundleSentinel.empty() && slurp(base + "/bundles.json", bj) && json::parse(bj, bv) && !bv["bundles"].a.empty()) g_bundleSentinel = bv["bundles"].a[0]["name"].str(); }
-        { std::string fj; json::V fv; if (slurp(base + "/FileRemap.json", fj) && json::parse(fj, fv)) for (auto& n : fv["ListFile"].a) { std::string nf = n["newFile"].str(); if (!nf.empty() && nf.find('.') == std::string::npos) g_weaponAcb.push_back(nf); } }
+        { std::string fj; json::V fv; if (slurp(base + "/FileRemap.json", fj) && json::parse(fj, fv)) for (auto& n : fv["ListFile"].a) { std::string nf = n["newFile"].str(); if (nf.size() > 4 && (nf.substr(nf.size() - 4) == ".acb" || nf.substr(nf.size() - 4) == ".ACB")) nf.resize(nf.size() - 4); if (!nf.empty() && nf.find('.') == std::string::npos) g_weaponAcb.push_back(nf); } }   // cue sheets, with or without ".acb" in the name
         for (int x = 0; x < 2; x++) { std::string dir = base + (x ? "/TextTables" : "/Tables");
             for (auto& f : list(dir)) if (f.size() > 5 && f != "PARAMETERS.json" && f.substr(f.size() - 5) == ".json") {
                 std::string js; json::V v; if (!slurp(dir + "/" + f, js) || !json::parse(js, v) || v.o.empty() || v.o[0].second.a.empty()) continue;
                 Watch w; w.mgr = x ? "OrangeTextDataManager" : "OrangeDataManager"; w.name = f.substr(0, f.size() - 5); w.file = dir + "/" + f; w.text = x; w.key = nullptr;
                 for (auto& r : v.o[0].second.a) { w.ids.push_back((int32_t)r["n_ID"].num()); w.skeys.push_back(r["w_KEY"].str()); } g_watch.push_back(w); }
         }
-        if (m.find("Zinogre_Iris") != std::string::npos) g_irisWanted = true;
+        if (m.find("MonHunCollabRestored") != std::string::npos || m.find("MHR_") != std::string::npos) g_mhrWanted = true;   // Monster Hunter collab characters
+        if (m.find("DmcCollabRestored") != std::string::npos) g_dmcWanted = true;
+        if (m.find("SFVCollabRestored") != std::string::npos || m.find("SFighter_") != std::string::npos) g_sfvWanted = true;    // Street Fighter collab characters                                            // Devil May Cry collab characters
     }
     // everything that changes game data runs on the game's main thread (from a per-frame update), never alongside it
     g_ready = true;

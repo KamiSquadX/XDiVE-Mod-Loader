@@ -16,9 +16,10 @@ struct Options {
     std::string selfLibDir;                              // where this tool's own-ABI libraries are (libxdboot.so on x86_64)
     std::string selfAbi;
     bool noLaunch = false;
+    bool allowMissing = false;                           // start even if the save uses characters/weapons of switched-off mods
     std::string status;                                  // extra copy of the log the loader app can read directly (its private folder)
     std::vector<std::string> importSlots;                // Steam save slots to copy into the game before it starts
-    std::string steamId;                                 // SteamID64 or friend code, when the saves folder has no steam_autocloud.vdf
+    std::string steamId;                                 // SteamID64 found by an earlier read of the saves folder (saves searching for it again)
 };
 std::string steamSavesJson(const std::string& userRoot, const std::string& steamId);
 int start(const Options& o, Out out);

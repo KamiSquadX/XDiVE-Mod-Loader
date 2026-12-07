@@ -6,6 +6,7 @@
 !/README.md
 !/LICENSE
 !/THIRD_PARTY_NOTICES.md
+!/docs/
 !/app/
 !/core/
 !/loader/
@@ -25,3 +26,4 @@
 *.apk
 *.so
 *.o
+/app/android/app/src/main/assets/bundled/

@@ -1,10 +1,13 @@
 #pragma once
 #include <functional>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 #include "unity.h"
 
 namespace conv {
+constexpr int kConverterVersion = 5;   // bump when the conversion output changes (a new version reconverts every mod once)
 using Log = std::function<void(const std::string&)>;
 
 // Where the game's own bundles are: asset pack folders and the base APK split (stored zip entries).
@@ -18,6 +21,7 @@ struct Stock {
 struct ShaderIndex {
     struct Entry { int64_t pathId; std::string name; u::Bytes data; std::vector<std::pair<std::string, int64_t>> deps; };
     u::SType type; bool haveType = false; std::vector<Entry> shaders;
+    std::map<std::string, std::string> cabs;   // lower-case CAB name -> the game bundle file (hash name) that holds it
     bool build(const Stock& s, const Log& log);
     bool save(const std::string& path) const;
     bool load(const std::string& path);

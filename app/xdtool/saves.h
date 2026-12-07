@@ -12,19 +12,22 @@ namespace saves {
 extern const char* const kSlots[6];   // AUTO_SAVE, SAVE_DATA_1 .. SAVE_DATA_5
 std::string slotKey(const std::string& slot, const std::string& playerId);
 
-struct SlotInfo { std::string slot, file; double exp = 0, playTime = 0, stage = 0, saveTime = 0; bool listed = false; };
+// slot: empty when the Steam account is not known (the user then picks the target slot)
+struct SlotInfo { std::string slot, key, file; double exp = 0, playTime = 0, stage = 0, saveTime = 0; bool listed = false; };
 struct Steam {
-    std::string steamId, error; bool matched = false; int files = 0;
+    std::string steamId, error, note; bool matched = false; int files = 0;
     std::vector<SlotInfo> slots;            // slots that have a save file
     std::string briefJson;                  // the PC slot list (JSON)
 };
-// Reads the PC save files under <dir> (any depth). The Steam account comes from steam_autocloud.vdf, from a folder named
-// by the account number, or from <userId> (SteamID64 or friend code / account number).
+// Reads the PC save files under <dir> (any depth). The Steam account comes from <userId> (a SteamID64 found before), a folder named
+// by the account number, or else is worked out from the slot list's file name (see findSteamId).
 Steam readSteam(const std::string& dir, const std::string& userId);
 std::string steamJson(const Steam& s, bool androidKeysKnown);
 
-// Copies the chosen slots into the game's PlayerPrefs XML text. androidKeys: slot name (and "BRIEF") -> key.
+// Copies the chosen saves into the game's PlayerPrefs XML text. androidKeys: slot name (and "BRIEF") -> key.
+// Each choice is a slot name (same slot, needs the Steam account) or "<file name>><target slot>".
 int applyToPrefs(const Steam& s, const std::vector<std::string>& slots, const std::map<std::string, std::string>& androidKeys, std::string& xml,
                  const std::function<void(const std::string&)>& log);
 std::string prefString(const std::string& xml, const std::string& name);   // decoded value, empty if missing
+std::vector<std::string> prefTexts(const std::string& xml);              // every stored string value as text (base64 + UTF-16 decoded, non-ASCII dropped)
 }  // namespace saves

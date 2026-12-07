@@ -4,6 +4,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <SDL3/SDL_opengles2.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <jni.h>
 #include <signal.h>
@@ -17,6 +18,7 @@
 #include <ctime>
 #include <deque>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -36,7 +38,7 @@
 static ImVec4 rgb(float r, float g, float b, float a = 1) { return ImVec4(r, g, b, a); }
 static const ImVec4 C_BG = rgb(0.043f, 0.055f, 0.086f), C_PANEL = rgb(0.078f, 0.102f, 0.157f), C_PANEL_H = rgb(0.125f, 0.165f, 0.243f), C_CONTROL = rgb(0.102f, 0.133f, 0.196f),
     C_BORDER = rgb(0.169f, 0.208f, 0.290f), C_ACCENT = rgb(0.604f, 0.361f, 1.0f), C_ACCENT_DIM = rgb(0.431f, 0.247f, 0.812f), C_TEXT = rgb(0.925f, 0.933f, 0.965f),
-    C_MUTED = rgb(0.529f, 0.565f, 0.659f), C_OK = rgb(0.32f, 0.85f, 0.55f), C_WARN = rgb(1.0f, 0.72f, 0.30f), C_BAD = rgb(1.0f, 0.40f, 0.42f), C_GLOW = rgb(0.35f, 0.85f, 0.95f);
+    C_MUTED = rgb(0.529f, 0.565f, 0.659f), C_OK = rgb(0.32f, 0.85f, 0.55f), C_WARN = rgb(1.0f, 0.72f, 0.30f), C_BAD = rgb(1.0f, 0.40f, 0.42f), C_GLOW = rgb(0.35f, 0.85f, 0.95f), C_BUNDLED = rgb(0.40f, 0.78f, 1.0f);   // C_BUNDLED: checkmarks of bundled mods
 static float g_scale = 1;
 static float px(float v) { return v * g_scale; }
 static ImFont *g_font, *g_bold, *g_big;
@@ -106,12 +108,13 @@ static bool findSu() {   // a hint only: Magisk's su folder can be hidden from a
     return false; }
 
 // ---------------------------------------------------------------- state
-struct Mod { std::string id, name, author, version, desc; bool code = false, converted = false, on = false; };
+struct Mod { std::string id, name, author, version, desc, group; bool code = false, converted = false, on = false, bundled = false, apk = false; };   // apk: from apkmods/ (made for Android)
 static std::vector<Mod> g_mods; static std::mutex g_mx; static std::atomic<bool> g_busy{false}, g_scanning{false};
 static std::string g_rootState = "Reading the mods folder...";  static bool g_rootOk = false;
 enum View { DASH, MODS, SETTINGS, PICK }; static View g_view = DASH; static int g_sel = 0; static char g_search[128];
-struct RunState { std::vector<std::string> log; std::string step, scriptOut; int prog = 0, total = 0; bool done = false, ok = false, show = false, finished = false, script = false, scriptRan = false; std::vector<std::string> problems, notes; } g_run;
-struct Settings { bool saveProtection = false, closeAfterStart = false, verboseLog = false, unlockFps = true, importSaves = false; std::string root, steamId; std::set<std::string> importSlots; int startMethod = 0; } g_set;   // startMethod: 0 auto, 1 root app (su), 2 Run script as root (Thor settings)   // root: the XDiVEModLoader folder (Android path)
+struct RunState { std::vector<std::string> log; std::string step, scriptOut; int prog = 0, total = 0; bool done = false, ok = false, show = false, finished = false, script = false, scriptRan = false; std::vector<std::string> problems, notes; std::vector<std::pair<std::string, std::string>> missing; } g_run;   // missing: switched-off mods the saves need (id, name)
+static bool g_allowMissing = false; static int g_after = 0;   // g_after: 1 turn the missing mods on and START, 2 START anyway
+struct Settings { bool saveProtection = false, closeAfterStart = false, verboseLog = false, unlockFps = true, importSaves = false; std::string root, steamId; std::set<std::string> importSlots, bundledSeen; int startMethod = 0; bool groupBySubfolder = true; } g_set;   // bundledSeen: bundled mods already offered (new ones start enabled)   // startMethod: 0 auto, 1 root app (su), 2 Run script as root (Thor settings)   // root: the XDiVEModLoader folder (Android path)
 static std::string jsonStr(const std::string& s) { std::string o = "\""; for (char c : s) { if (c == '"' || c == '\\') o += '\\'; o += c; } return o + "\""; }
 static std::string pretty(const std::string& p) {   // as the player knows it from a file manager
     if (p.compare(0, 19, "/storage/emulated/0") == 0) return "Internal storage" + p.substr(19);
@@ -123,24 +126,68 @@ static std::string settingsPath() { return g_dataDir + "/settings.json"; }
 static void saveSettings() {
     std::set<std::string> on; if (g_mods.empty()) on = g_savedOn; else for (auto& m : g_mods) if (m.on) on.insert(m.id);
     std::string s = "{\"enabled\":["; bool f = true; for (auto& id : on) { s += (f ? "" : ",") + jsonStr(id); f = false; }
-    s += "],\"saveProtection\":" + std::string(g_set.saveProtection ? "true" : "false") + ",\"closeAfterStart\":" + (g_set.closeAfterStart ? "true" : "false") + ",\"verboseLog\":" + (g_set.verboseLog ? "true" : "false") + ",\"root\":" + jsonStr(g_set.root) + ",\"startMethod\":" + std::to_string(g_set.startMethod) + ",\"startV\":2" + ",\"fpsOff\":" + (g_set.unlockFps ? "false" : "true") + ",\"importSaves\":" + (g_set.importSaves ? "true" : "false") + ",\"steamId\":" + jsonStr(g_set.steamId) + ",\"importSlots\":[";
-    { bool f2 = true; for (auto& sl : g_set.importSlots) { s += (f2 ? "" : ",") + jsonStr(sl); f2 = false; } } s += "]}";
+    s += "],\"saveProtection\":" + std::string(g_set.saveProtection ? "true" : "false") + ",\"closeAfterStart\":" + (g_set.closeAfterStart ? "true" : "false") + ",\"verboseLog\":" + (g_set.verboseLog ? "true" : "false") + ",\"root\":" + jsonStr(g_set.root) + ",\"startMethod\":" + std::to_string(g_set.startMethod) + ",\"startV\":2" + ",\"fpsOff\":" + (g_set.unlockFps ? "false" : "true") + ",\"groupOff\":" + (g_set.groupBySubfolder ? "false" : "true") + ",\"importSaves\":" + (g_set.importSaves ? "true" : "false") + ",\"steamId\":" + jsonStr(g_set.steamId) + ",\"importSlots\":[";
+    { bool f2 = true; for (auto& sl : g_set.importSlots) { s += (f2 ? "" : ",") + jsonStr(sl); f2 = false; } } s += "],\"bundledSeen\":[";
+    { bool f2 = true; for (auto& b : g_set.bundledSeen) { s += (f2 ? "" : ",") + jsonStr(b); f2 = false; } } s += "]}";
     FILE* fp = fopen(settingsPath().c_str(), "w"); if (fp) { fputs(s.c_str(), fp); fclose(fp); }
+    // a copy in the loader folder: uninstalling the app removes its private files only, so a reinstall gets the choices back from here
+    if (!g_set.root.empty()) { FILE* f2 = fopen((g_set.root + "/loader-settings.json").c_str(), "w"); if (f2) { fputs(s.c_str(), f2); fclose(f2); } }
 }
-static std::set<std::string> loadSettings() {
-    std::set<std::string> on; FILE* fp = fopen(settingsPath().c_str(), "r"); if (!fp) return on; std::string s; char b[4096]; size_t n; while ((n = fread(b, 1, sizeof b, fp)) > 0) s.append(b, n); fclose(fp);
+static std::set<std::string> loadSettings(const std::string& path = std::string()) {
+    std::set<std::string> on; FILE* fp = fopen((path.empty() ? settingsPath() : path).c_str(), "r"); if (!fp) return on; std::string s; char b[4096]; size_t n; while ((n = fread(b, 1, sizeof b, fp)) > 0) s.append(b, n); fclose(fp);
     json::V v; if (!json::parse(s, v)) return on; for (auto& e : v["enabled"].a) on.insert(e.str()); g_savedOn = on;
-    g_set.saveProtection = v["saveProtection"].b; g_set.closeAfterStart = v["closeAfterStart"].b; g_set.verboseLog = v["verboseLog"].b; g_set.root = v["root"].str(); g_set.startMethod = v["startV"].num() >= 2 ? (int)v["startMethod"].num() : 0; g_set.unlockFps = !v["fpsOff"].b; g_set.importSaves = v["importSaves"].b; g_set.steamId = v["steamId"].str(); g_set.importSlots.clear(); for (auto& e : v["importSlots"].a) g_set.importSlots.insert(e.str()); return on;
+    g_set.saveProtection = v["saveProtection"].b; g_set.closeAfterStart = v["closeAfterStart"].b; g_set.verboseLog = v["verboseLog"].b; g_set.root = v["root"].str(); g_set.startMethod = v["startV"].num() >= 2 ? (int)v["startMethod"].num() : 0; g_set.unlockFps = !v["fpsOff"].b; g_set.groupBySubfolder = !v["groupOff"].b; g_set.importSaves = v["importSaves"].b; g_set.steamId = v["steamId"].str(); g_set.importSlots.clear(); for (auto& e : v["importSlots"].a) g_set.importSlots.insert(e.str()); g_set.bundledSeen.clear(); for (auto& e : v["bundledSeen"].a) g_set.bundledSeen.insert(e.str()); return on;
+}
+// ---------------------------------------------------------------- bundled collabs
+static bool writeText(const std::string& p, const std::string& t); static bool readAll(const std::string& p, std::string& t);
+// assets/bundled/list.txt: "<collab> <md5>" per collab, <collab>.tar beside it. Each is unpacked to <root>/cache/bundled/<collab>/
+// when that folder's .bundle stamp differs (first launch, or an app update that changed it).
+static void mkdirsP(const std::string& d) { for (size_t i = 1; i <= d.size(); i++) if (i == d.size() || d[i] == '/') mkdir(d.substr(0, i).c_str(), 0775); }
+static void removeAll(const std::string& p) { struct stat st; if (lstat(p.c_str(), &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) { if (DIR* d = opendir(p.c_str())) { while (dirent* e = readdir(d)) { std::string n = e->d_name; if (n != "." && n != "..") removeAll(p + "/" + n); } closedir(d); } rmdir(p.c_str()); } else unlink(p.c_str()); }
+static bool untar(const char* asset, const std::string& to) {
+    SDL_IOStream* io = SDL_IOFromFile(asset, "rb"); if (!io) return false; bool ok = true; char h[512]; std::vector<char> buf(1 << 16);
+    while (SDL_ReadIO(io, h, 512) == 512) {
+        if (!h[0]) break; std::string name(h, strnlen(h, 100)), prefix(h + 345, strnlen(h + 345, 155)); if (!prefix.empty()) name = prefix + "/" + name;
+        unsigned long long size = strtoull(std::string(h + 124, 12).c_str(), nullptr, 8); char type = h[156]; unsigned long long pad = (512 - size % 512) % 512;
+        if (name.find("..") != std::string::npos) { ok = false; break; }
+        std::string path = to + "/" + name;
+        if (type == '5') { mkdirsP(path); continue; }
+        FILE* f = nullptr; if (type == '0' || type == 0) { mkdirsP(path.substr(0, path.rfind('/'))); f = fopen(path.c_str(), "wb"); if (!f) ok = false; }
+        for (unsigned long long left = size + pad; left > 0;) { size_t n = SDL_ReadIO(io, buf.data(), (size_t)std::min<unsigned long long>(left, buf.size())); if (!n) { ok = false; break; }
+            if (f) { size_t data = (size_t)std::min<unsigned long long>(n, left > pad ? left - pad : 0); fwrite(buf.data(), 1, data, f); } left -= n; }
+        if (f) fclose(f); if (!ok) break; }
+    SDL_CloseIO(io); return ok; }
+static void unpackBundled(const std::string& root) {
+    size_t n = 0; char* list = (char*)SDL_LoadFile("bundled/list.txt", &n); std::string l = list ? std::string(list, n) : std::string(); if (list) SDL_free(list);
+    // collabs this app no longer ships (or none at all): their unpacked copies go
+    if (DIR* d = opendir((root + "/cache/bundled").c_str())) { std::vector<std::string> gone; while (dirent* e = readdir(d)) { std::string id = e->d_name; if (id[0] != '.' && l.find(id + " ") == std::string::npos) gone.push_back(id); } closedir(d);
+        for (auto& id : gone) removeAll(root + "/cache/bundled/" + id); }
+    for (size_t a = 0; a < l.size();) { size_t e = l.find('\n', a); if (e == std::string::npos) e = l.size(); std::string line = l.substr(a, e - a); a = e + 1;
+        size_t sp = line.find(' '); if (sp == std::string::npos) continue; std::string id = line.substr(0, sp), md5 = line.substr(sp + 1);
+        std::string dir = root + "/cache/bundled/" + id, stamp; readAll(dir + "/.bundle", stamp); if (stamp == md5) continue;
+        { std::lock_guard<std::mutex> lk(g_mx); g_rootState = "Setting up the bundled mods (first launch, this takes a moment)..."; }
+        removeAll(dir); mkdirsP(root + "/cache/bundled");
+        if (untar(("bundled/" + id + ".tar").c_str(), root + "/cache/bundled") && writeText(dir + "/.bundle", md5)) continue;
+        std::lock_guard<std::mutex> lk(g_mx); g_rootState = "The bundled mods could not be set up in " + pretty(root) + "/cache/bundled. Check free space, then tap Rescan."; }
 }
 static void rescan() {
     if (g_scanning.exchange(true)) return;
     std::thread([] {
         std::string root; { std::lock_guard<std::mutex> lk(g_mx); root = g_set.root; } if (root.empty()) { g_scanning = false; return; }
+        unpackBundled(root);
         std::string out; bool ok = runTool("scan --root " + shellQuote(root), [&](const std::string& l) { out += l; });
         std::lock_guard<std::mutex> lk(g_mx); std::set<std::string> on = loadSettings(); for (auto& m : g_mods) if (m.on) on.insert(m.id);
         json::V v; if (ok && json::parse(out, v) && v.t == json::ARR) { g_rootOk = true; g_rootState = "Mods folder ready";
-            std::vector<Mod> mods; for (auto& e : v.a) { Mod m; m.id = e["id"].str(); m.name = e["name"].str(); m.author = e["author"].str(); m.version = e["version"].str(); m.desc = e["description"].str(); m.code = e["code"].b; m.converted = e["converted"].b; m.on = on.count(m.id) > 0; mods.push_back(m); }
-            g_mods = mods; if (g_sel >= (int)g_mods.size()) g_sel = 0; }
+            std::vector<Mod> mods; bool seen = false;
+            for (auto& e : v.a) { Mod m; m.id = e["id"].str(); m.name = e["name"].str(); m.author = e["author"].str(); m.version = e["version"].str(); m.desc = e["description"].str(); m.code = e["code"].b; m.converted = e["converted"].b; m.group = e["group"].str(); m.bundled = e["bundled"].b; m.apk = e["apk"].b; m.on = on.count(m.id) > 0;
+                if (m.bundled && g_set.bundledSeen.insert(m.id).second) { m.on = true; seen = true; }   // bundled mods start enabled (once: the player's choice is kept after that)
+                mods.push_back(m); }
+            // sections in a fixed order (Bundled Mods, APK Mods, Mods), each in alphabetical order
+            auto sec = [](const Mod& m) { return m.bundled ? 0 : m.apk ? 1 : 2; };
+            auto key = [](const Mod& m) { std::string k = m.group + "\x01" + m.name; for (auto& c : k) c = (char)tolower((unsigned char)c); return k; };
+            std::stable_sort(mods.begin(), mods.end(), [&](const Mod& a, const Mod& b) { return sec(a) != sec(b) ? sec(a) < sec(b) : key(a) < key(b); });
+            g_mods = mods; if (g_sel >= (int)g_mods.size()) g_sel = 0; if (seen) saveSettings(); }
         else { g_rootOk = false; g_rootState = "The mods folder could not be read. Check that file access is allowed, then tap Rescan.\n" + out.substr(0, 300); }
         g_scanning = false; }).detach();
 }
@@ -148,12 +195,15 @@ static std::atomic<int> g_autoRoot{-1};   // Automatic: -1 not tried yet, 1 a ro
 static bool useScript() { return g_set.startMethod == 2 || (g_set.startMethod == 0 && (g_autoRoot == 0 || (g_autoRoot < 0 && !g_hasSu))); }
 static void runLine(const std::string& l) { auto& r = g_run;   // one line of the worker's START output (g_mx held)
     if (!l.compare(0, 5, "STEP ")) r.step = l.substr(5); else if (!l.compare(0, 9, "PROGRESS ")) { int a = 0, b = 0; if (sscanf(l.c_str() + 9, "%d %d", &a, &b) == 2) { r.prog = a; r.total = b; } }
-    else if (!l.compare(0, 8, "PROBLEM ")) r.problems.push_back(l.substr(8)); else if (!l.compare(0, 6, "SAVES ")) { r.notes.push_back(l.substr(6)); g_set.importSaves = false; saveSettings(); } else if (!l.compare(0, 5, "DONE ")) { r.step = l.substr(5); r.ok = true; r.finished = true; } else if (!l.compare(0, 6, "ERROR ")) { r.step = l.substr(6); r.ok = false; r.finished = true; }
+    else if (!l.compare(0, 8, "PROBLEM ")) r.problems.push_back(l.substr(8));
+    else if (!l.compare(0, 8, "MISSING ")) { size_t t = l.find('\t'); r.missing.push_back({l.substr(8, t == std::string::npos ? std::string::npos : t - 8), t == std::string::npos ? l.substr(8) : l.substr(t + 1)}); }
+    else if (!l.compare(0, 5, "KEPT ")) { for (auto& m : g_mods) if (m.id == l.substr(5)) m.on = true; saveSettings(); r.notes.push_back("Save protection kept a mod on: your saves use its characters or weapons"); } else if (!l.compare(0, 6, "SAVES ")) { r.notes.push_back(l.substr(6)); g_set.importSaves = false; saveSettings(); } else if (!l.compare(0, 5, "DONE ")) { r.step = l.substr(5); r.ok = true; r.finished = true; } else if (!l.compare(0, 6, "ERROR ")) { r.step = l.substr(6); r.ok = false; r.finished = true; }
     if (!l.compare(0, 15, "SCRIPT finished") && !r.finished) { r.finished = true; r.ok = false; r.step = "The start script ended before X DiVE started. See logs/script.txt in the loader folder."; }
     r.log.push_back(l); if (r.log.size() > 400) r.log.erase(r.log.begin()); }
 static std::string startArgs(const std::string& modsFile) {
     std::string a = "start --root " + shellQuote(g_set.root) + " --mods-file " + shellQuote(modsFile) + " --lib " + shellQuote(g_libDir) + " --self-lib " + shellQuote(g_libDir);
     if (g_set.saveProtection) a += " --flag SAVEPROTECT";
+    if (g_allowMissing) { a += " --allow-missing"; g_allowMissing = false; }   // one start only
     if (g_set.unlockFps && g_maxHz > 60) a += " --flag FPS_" + std::to_string(g_maxHz);
     if (g_set.importSaves && !g_set.importSlots.empty()) { std::string l; for (auto& sl : g_set.importSlots) l += (l.empty() ? "" : ",") + sl; a += " --import-saves " + shellQuote(l); if (!g_set.steamId.empty()) a += " --steam-id " + shellQuote(g_set.steamId); }
     return a; }
@@ -244,13 +294,24 @@ static void startWith(bool useScriptRunner, const std::string& list) {
 
 // ---------------------------------------------------------------- Steam saves (Settings)
 struct SteamSaves { bool loading = false, read = false; json::V v; } g_steam;
-static char g_steamIdBuf[40];
 static void readSteamSaves() {
     { std::lock_guard<std::mutex> lk(g_mx); if (g_steam.loading || g_set.root.empty()) return; g_steam.loading = true; }
     std::string args; { std::lock_guard<std::mutex> lk(g_mx); args = "steamsaves --root " + shellQuote(g_set.root) + (g_set.steamId.empty() ? std::string() : " --steam-id " + shellQuote(g_set.steamId)); }
     std::thread([args] { std::string out; runTool(args, [&](const std::string& l) { out += l; }); json::V v; bool ok = json::parse(out, v) && v.t == json::OBJ;
         std::lock_guard<std::mutex> lk(g_mx); g_steam.loading = false; g_steam.read = true; g_steam.v = ok ? v : json::V();
-        if (ok && g_set.importSlots.empty()) for (auto& e : v["slots"].a) if (e["listed"].b) g_set.importSlots.insert(e["slot"].str()); }).detach();
+        if (!ok) return;
+        bool changed = false;
+        // the Steam account the loader worked out is kept, so the next read (and START) need not search for it again
+        if (v["matched"].b && v["steamId"].str() != g_set.steamId) { g_set.steamId = v["steamId"].str(); changed = true; }
+        // choices are "<file>><slot>"; keep those whose save is still here (older versions stored a bare slot name: turned into its save)
+        std::set<std::string> keep;
+        for (auto& c : g_set.importSlots) { size_t gt = c.find('>');
+            for (auto& e : v["slots"].a) if (e["listed"].b) {
+                if (gt == std::string::npos ? e["slot"].str() == c : e["key"].str() == c.substr(0, gt)) { keep.insert(gt == std::string::npos ? e["key"].str() + ">" + c : c); break; } } }
+        // nothing picked yet: each save goes to the slot it had on Steam
+        if (keep.empty()) for (auto& e : v["slots"].a) if (e["listed"].b && !e["slot"].str().empty()) keep.insert(e["key"].str() + ">" + e["slot"].str());
+        if (keep != g_set.importSlots) { g_set.importSlots = keep; changed = true; }
+        if (changed) saveSettings(); }).detach();
 }
 static std::string slotName(const std::string& s) { return s == "AUTO_SAVE" ? "Auto save" : s.compare(0, 10, "SAVE_DATA_") == 0 ? "Slot " + s.substr(10) : s; }
 
@@ -293,12 +354,14 @@ static void useFolder() {
     std::string newRoot = loaderFolderFor(g_pk.path), old = g_pk.first ? std::string(kLegacyRoot) : g_set.root;
     bool move = (g_pk.first || g_pk.moveOld) && !old.empty() && old != newRoot;
     g_pk.busy = true; g_pk.status = "Setting up " + pretty(newRoot) + " ...";
-    std::thread([newRoot, old, move] {
+    bool first = g_pk.first;
+    std::thread([newRoot, old, move, first] {
         std::string log; auto add = [&](const std::string& l) { log += l + "\n"; }; bool ok = true;
         if (move) ok = runTool("move " + shellQuote(old) + " " + shellQuote(newRoot), add);
         if (ok) ok = runTool("setup " + shellQuote(newRoot), add);
         { std::lock_guard<std::mutex> lk(g_mx); g_pk.busy = false;
-          if (ok) { g_set.root = newRoot; saveSettings(); g_view = DASH; g_pk.status.clear(); } else g_pk.status = "This folder could not be used:\n" + log; }
+          if (ok) { struct stat st; if (first && stat((newRoot + "/loader-settings.json").c_str(), &st) == 0) loadSettings(newRoot + "/loader-settings.json");   // after a reinstall: the choices kept in the folder
+                    g_set.root = newRoot; saveSettings(); g_view = DASH; g_pk.status.clear(); } else g_pk.status = "This folder could not be used:\n" + log; }
         if (ok) rescan(); }).detach();
 }
 static void pickerView(float w, float h) {
@@ -307,7 +370,7 @@ static void pickerView(float w, float h) {
     ImGui::PushFont(g_bold); ImGui::Text("%s", k.first ? "Where should the mod loader keep its files?" : "Change the loader folder"); ImGui::PopFont();
     ImGui::TextColored(C_MUTED, "Open a folder, then tap Use This Folder. An XDiVEModLoader folder is made inside it, with mods, config, saves and logs.");
     std::string dest = loaderFolderFor(k.path); bool moveLine = (!k.first && !g_set.root.empty() && dest != g_set.root) || (k.first && dest != kLegacyRoot);
-    int lines = 1 + (moveLine ? 1 : 0) + (k.status.empty() ? 0 : 1 + (int)std::count(k.status.begin(), k.status.end(), (char)10));
+    int lines = 1 + (moveLine ? 1 : 0) + (k.first ? 1 : 0) + (k.status.empty() ? 0 : 1 + (int)std::count(k.status.begin(), k.status.end(), (char)10));
     float bottom = lines * ImGui::GetFrameHeightWithSpacing() + px(50) + ImGui::GetStyle().ItemSpacing.y * 2, lh = h - (ImGui::GetCursorPosY() - top) - bottom;
     ImGui::BeginChild("vols", ImVec2(w * 0.27f, lh), ImGuiChildFlags_Borders); sectionTitle("L O C A T I O N S"); ImGui::Spacing();
     bool atVol = false; for (auto& v : k.vols) { bool in = k.path == v.second || k.path.compare(0, v.second.size() + 1, v.second + "/") == 0; if (k.path == v.second) atVol = true;
@@ -333,6 +396,7 @@ static void pickerView(float w, float h) {
     ImGui::TextColored(C_MUTED, "Mods will go in:"); ImGui::SameLine(); ImGui::Text("%s/mods", pretty(dest).c_str());
     if (!k.first && !g_set.root.empty() && dest != g_set.root) ImGui::Checkbox(("Move my mods, config and saves from " + pretty(g_set.root)).c_str(), &k.moveOld);
     else if (k.first && dest != kLegacyRoot) ImGui::TextColored(C_MUTED, "Anything already in Internal storage/XDiVEModLoader is moved here.");
+    if (k.first) ImGui::TextColored(C_MUTED, "Reinstalled the loader? Pick the same folder as before: your mods and settings are still there and come back.");
     if (!k.status.empty()) ImGui::TextColored(k.busy ? C_ACCENT : C_BAD, "%s", k.status.c_str());
     float bw = px(260); ImGui::SetCursorPosX(ImGui::GetCursorPosX() + w - bw - (k.first ? 0 : px(160) + ImGui::GetStyle().ItemSpacing.x));
     if (!k.first) { if (ImGui::Button("Cancel", ImVec2(px(160), px(50))) && !k.busy) g_view = SETTINGS; ImGui::SameLine(); }
@@ -367,7 +431,7 @@ static void dashboard(float w, float h) {
     ImGui::EndChild(); ImGui::SameLine();
     ImGui::BeginChild("how", ImVec2(0, h), ImGuiChildFlags_Borders); dragScroll();
     sectionTitle("H O W   T O   A D D   M O D S"); ImGui::Spacing();
-    ImGui::TextWrapped("1. Download PC mods (Tangerine / BepInEx format) from Nexus Mods.\n2. Copy each mod folder into %s/mods. Folders like BepInEx/mods/... work as they are. Put .cfg files in the config folder.\n3. Open Mods, switch on the ones you want, then press START.\n\nThe loader converts new mods for Android the first time (this can take a minute), installs them, and starts X DiVE with them loaded. Switching a mod off and pressing START removes it again.", pretty(g_set.root).c_str());
+    ImGui::TextWrapped("1. Download PC mods (Tangerine / BepInEx format) from Nexus Mods.\n2. Copy each mod folder into %s/mods. Folders like BepInEx/mods/... work as they are. Put .cfg files in the config folder. Mods already converted for Android go in the apkmods folder instead.\n3. Open Mods, switch on the ones you want, then press START.\n\nThe loader converts new mods for Android the first time (this can take a minute), installs them, and starts X DiVE with them loaded. Switching a mod off and pressing START removes it again.", pretty(g_set.root).c_str());
     ImGui::Spacing(); if (code) ImGui::TextColored(C_WARN, "%d enabled mod(s) contain PC code (.dll). Their data loads, but their custom code needs an Android port.", code);
     if (!g_run.log.empty() && !g_run.show) { ImGui::Spacing(); sectionTitle("L A S T   S T A R T"); ImGui::TextColored(g_run.ok ? C_OK : C_BAD, "%s", g_run.step.c_str()); for (auto& n : g_run.notes) ImGui::TextColored(C_OK, "- %s", n.c_str()); for (auto& p : g_run.problems) ImGui::TextColored(C_WARN, "- %s", p.c_str()); }
     ImGui::EndChild();
@@ -377,25 +441,69 @@ static void modsView(float w, float h) {
     if (ImGui::Button(g_scanning ? "Scanning..." : "Rescan")) rescan(); ImGui::SameLine(); if (ImGui::Button("Enable all")) { for (auto& m : g_mods) m.on = true; saveSettings(); }
     ImGui::SameLine(); if (ImGui::Button("Disable all")) { for (auto& m : g_mods) m.on = false; saveSettings(); }
     ImGui::SameLine(); ImGui::SetNextItemWidth(px(360)); ImGui::InputTextWithHint("##s", "Search mods...", g_search, sizeof g_search);
+    {   // list options: a button with three lines (wide to narrow), under "< Back"
+        float bh = ImGui::GetFrameHeight(), bw = px(64); ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - bw);
+        ImVec2 bp = ImGui::GetCursorScreenPos(); if (ImGui::Button("##view", ImVec2(bw, bh)) && tapOk()) ImGui::OpenPopup("viewMenu");
+        ImDrawList* dl = ImGui::GetWindowDrawList(); ImU32 c = ImGui::GetColorU32(C_TEXT); float cx = bp.x + bw * 0.5f, cy = bp.y + bh * 0.5f, t = px(3.5f), gap = px(8);
+        for (int k = 0; k < 3; k++) { float half = px(14) - k * px(4.5f); float y = cy + (k - 1) * gap; dl->AddLine(ImVec2(cx - half, y), ImVec2(cx + half, y), c, t);
+            dl->AddCircleFilled(ImVec2(cx - half, y), t * 0.5f, c); dl->AddCircleFilled(ImVec2(cx + half, y), t * 0.5f, c); }
+        ImGui::SetNextWindowPos(ImVec2(bp.x + bw, bp.y + bh + px(4)), ImGuiCond_Always, ImVec2(1, 0));
+        if (ImGui::BeginPopup("viewMenu")) { if (ImGui::Checkbox("Group by subfolder", &g_set.groupBySubfolder)) saveSettings(); ImGui::EndPopup(); } }
     float lw = w * 0.42f, lh = h - ImGui::GetFrameHeightWithSpacing();
     ImGui::BeginChild("list", ImVec2(lw, lh), ImGuiChildFlags_Borders); dragScroll();
-    if (g_mods.empty()) ImGui::TextWrapped("%s", g_rootOk ? ("No mods yet. Copy PC mod folders into " + pretty(g_set.root) + "/mods, then tap Rescan.").c_str() : g_rootState.c_str());
-    std::string group;
-    for (int i = 0; i < (int)g_mods.size(); i++) { Mod& m = g_mods[i];
-        std::string hay = m.name + " " + m.id; std::string q = g_search; auto lo = [](std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }; if (!q.empty() && lo(hay).find(lo(q)) == std::string::npos) continue;
-        std::string g = m.id.find('/') != std::string::npos ? m.id.substr(0, m.id.rfind('/')) : "Mods";
-        if (g != group) { group = g; ImGui::PushStyleColor(ImGuiCol_Header, C_CONTROL); ImGui::Selectable(("  " + g).c_str(), true, ImGuiSelectableFlags_Disabled); ImGui::PopStyleColor(); }
-        ImGui::PushID(i); if (ImGui::Checkbox("##on", &m.on)) { if (tapOk()) saveSettings(); else m.on = !m.on; } ImGui::SameLine();
+    std::string q = g_search; auto lo = [](std::string x) { for (auto& c : x) c = (char)tolower((unsigned char)c); return x; };
+    auto match = [&](const Mod& m) { return q.empty() || lo(m.name + " " + m.id + " " + m.group).find(lo(q)) != std::string::npos; };
+    auto row = [&](int i) { Mod& m = g_mods[i];   // one mod: checkbox (light blue for bundled mods), name, state
+        bool blue = m.bundled || m.apk; ImGui::PushID(i); if (blue) ImGui::PushStyleColor(ImGuiCol_CheckMark, C_BUNDLED);
+        if (ImGui::Checkbox("##on", &m.on)) { if (tapOk()) saveSettings(); else m.on = !m.on; } if (blue) ImGui::PopStyleColor(); ImGui::SameLine();
         std::string label = m.name + "\n" + (m.version.empty() ? std::string("") : m.version + "  ") + (m.converted ? "ready" : "not converted yet") + (m.code ? "  (has PC code)" : "");
-        if (ImGui::Selectable(label.c_str(), g_sel == i, 0, ImVec2(0, ImGui::GetTextLineHeight() * 2 + px(4))) && tapOk()) g_sel = i; ImGui::PopID(); }
+        if (ImGui::Selectable(label.c_str(), g_sel == i, 0, ImVec2(0, ImGui::GetTextLineHeight() * 2 + px(4))) && tapOk()) g_sel = i; ImGui::PopID(); };
+    auto header = [&](const char* t) { ImGui::PushStyleColor(ImGuiCol_Header, C_CONTROL); ImGui::Selectable(t, true, ImGuiSelectableFlags_Disabled); ImGui::PopStyleColor(); };
+    if (g_mods.empty()) ImGui::TextWrapped("%s", g_rootOk ? ("No mods yet. Copy PC mod folders into " + pretty(g_set.root) + "/mods, then tap Rescan.").c_str() : g_rootState.c_str());
+    // Bundled Mods: one row per collab (all its mods on/off), the triangle at the right end opens it to switch single mods
+    static std::set<std::string> open;
+    std::vector<std::string> groups; for (auto& m : g_mods) if (m.bundled && std::find(groups.begin(), groups.end(), m.group) == groups.end()) groups.push_back(m.group);
+    if (!groups.empty()) header("  Bundled Mods");
+    for (auto& g : groups) {
+        std::vector<int> ids; int on = 0; bool any = false; for (int i = 0; i < (int)g_mods.size(); i++) if (g_mods[i].bundled && g_mods[i].group == g) { ids.push_back(i); on += g_mods[i].on; any |= match(g_mods[i]); }
+        if (!any && !match(Mod{"", g})) continue;
+        ImGui::PushID(g.c_str()); bool all = on == (int)ids.size(), mixed = on > 0 && !all, v = all;
+        ImGui::PushStyleColor(ImGuiCol_CheckMark, C_BUNDLED); if (mixed) ImGui::PushItemFlag(ImGuiItemFlags_MixedValue, true);
+        if (ImGui::Checkbox("##all", &v)) { if (tapOk()) { for (int i : ids) g_mods[i].on = !all; saveSettings(); } }
+        if (mixed) ImGui::PopItemFlag(); ImGui::PopStyleColor(); ImGui::SameLine();
+        bool isOpen = open.count(g) > 0 || (!q.empty() && any); float tri = px(30), right = ImGui::GetContentRegionAvail().x;
+        ImGui::BeginGroup(); ImGui::PushFont(g_bold); ImGui::TextUnformatted(g.c_str()); ImGui::PopFont(); ImGui::TextColored(C_MUTED, "%d of %d enabled", on, (int)ids.size()); ImGui::EndGroup();
+        ImGui::SameLine(ImGui::GetCursorPosX() + right - tri - px(8)); ImVec2 tp = ImGui::GetCursorScreenPos(); float th = ImGui::GetTextLineHeight() * 2;
+        if (ImGui::InvisibleButton("##tri", ImVec2(tri, th)) && tapOk()) { if (open.count(g)) open.erase(g); else open.insert(g); }
+        ImU32 col = ImGui::GetColorU32(ImGui::IsItemHovered() ? C_TEXT : C_BUNDLED); float cx = tp.x + tri * 0.5f, cy = tp.y + th * 0.5f, r = px(8);
+        if (isOpen) ImGui::GetWindowDrawList()->AddTriangleFilled(ImVec2(cx - r, cy - r * 0.55f), ImVec2(cx + r, cy - r * 0.55f), ImVec2(cx, cy + r * 0.75f), col);   // pointing down: open
+        else ImGui::GetWindowDrawList()->AddTriangleFilled(ImVec2(cx - r * 0.55f, cy - r), ImVec2(cx - r * 0.55f, cy + r), ImVec2(cx + r * 0.75f, cy), col);         // pointing right: collapsed
+        ImGui::PopID();
+        if (isOpen) { ImGui::Indent(px(34)); for (int i : ids) if (match(g_mods[i])) row(i); ImGui::Unindent(px(34)); }
+        ImGui::Spacing(); }
+    // APK Mods (made for Android, from apkmods/), then the player's PC mods (from mods/)
+    bool anyApk = false, anyOwn = false; for (auto& m : g_mods) { anyApk |= m.apk; anyOwn |= !m.bundled && !m.apk; }
+    // with "Group by subfolder" (list options button), mods in sub-folders of mods/ or apkmods/ are listed under the sub-folder's name
+    auto section = [&](bool apk) {
+        auto sub = [&](const Mod& m) { std::string id = apk ? m.id.substr(4) : m.id; size_t sl = id.rfind('/'); return g_set.groupBySubfolder && sl != std::string::npos ? id.substr(0, sl) : std::string(); };
+        std::vector<int> ids; for (int i = 0; i < (int)g_mods.size(); i++) if (!g_mods[i].bundled && g_mods[i].apk == apk && match(g_mods[i])) ids.push_back(i);
+        std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { std::string sa = lo(sub(g_mods[a])), sb = lo(sub(g_mods[b])); return sa != sb ? sa < sb : lo(g_mods[a].name) < lo(g_mods[b].name); });   // loose mods first, then each sub-folder
+        std::string cur; bool ind = false;
+        for (int i : ids) { std::string s = sub(g_mods[i]);
+            if (s != cur) { if (ind) ImGui::Unindent(px(20)); cur = s; ind = !s.empty(); if (ind) { ImGui::TextColored(C_MUTED, "%s", s.c_str()); ImGui::Indent(px(20)); } }
+            row(i); }
+        if (ind) ImGui::Unindent(px(20)); };
+    if (anyApk) { header("  APK Mods"); section(true); ImGui::Spacing(); }
+    if (anyOwn && (anyApk || !groups.empty())) header("  Mods");
+    section(false);
     ImGui::EndChild(); ImGui::SameLine();
     ImGui::BeginChild("detail", ImVec2(0, lh), ImGuiChildFlags_Borders); dragScroll();
     if (g_sel < (int)g_mods.size()) { Mod& m = g_mods[g_sel];
-        ImGui::PushFont(g_bold); ImGui::TextColored(C_ACCENT, "%s", m.name.c_str()); ImGui::PopFont(); ImGui::TextColored(C_MUTED, "%s", m.id.c_str());
+        ImGui::PushFont(g_bold); ImGui::TextColored(m.bundled || m.apk ? C_BUNDLED : C_ACCENT, "%s", m.name.c_str()); ImGui::PopFont(); ImGui::TextColored(C_MUTED, "%s", m.bundled ? ("Bundled with the loader: " + m.group).c_str() : m.apk ? ("Made for Android (apkmods/" + m.id.substr(4) + ")").c_str() : m.id.c_str());
         if (!m.version.empty()) ImGui::TextColored(C_MUTED, "Version %s", m.version.c_str()); if (!m.author.empty()) ImGui::TextColored(C_MUTED, "by: %s", m.author.c_str()); ImGui::Spacing();
         if (!m.desc.empty()) ImGui::TextWrapped("%s", m.desc.c_str()); ImGui::Spacing();
         ImGui::TextColored(m.on ? C_OK : C_MUTED, m.on ? "Enabled" : "Disabled");
-        ImGui::TextColored(m.converted ? C_OK : C_MUTED, m.converted ? "Converted for Android" : "Will be converted when you press START");
+        ImGui::TextColored(m.converted ? C_OK : C_MUTED, m.apk ? "Made for Android: installed as it is" : m.converted ? "Converted for Android" : "Will be converted when you press START");
         if (m.code) ImGui::TextWrapped("This mod includes PC code (.dll). Its tables, models and images load on Android, but its custom code does not run until an Android port exists.");
         if (ImGui::Button(m.on ? "Disable" : "Enable", ImVec2(px(160), 0))) { m.on = !m.on; saveSettings(); } }
     ImGui::EndChild();
@@ -405,29 +513,42 @@ static void settingsView(float w, float h) {
     sectionTitle("S T E A M   S A V E S"); ImGui::Spacing();
     { static bool asked = false; if (!asked) { asked = true; readSteamSaves(); } }
     { std::lock_guard<std::mutex> lk(g_mx); const json::V& v = g_steam.v;
-      ImGui::PushStyleColor(ImGuiCol_Text, C_MUTED); ImGui::TextWrapped("Bring your PC (Steam) progress to this device. Copy the PC game's save files into %s/saves: the files with 32-character names (like EA1851C2C704EDBCA7A1BC02DFA279F4), plus steam_autocloud.vdf from the game's SaveData folder if you have it.", pretty(g_set.root).c_str()); ImGui::PopStyleColor();
-      if (g_steam.loading || !g_steam.read) ImGui::TextColored(C_MUTED, "Reading the saves folder...");
+      ImGui::PushStyleColor(ImGuiCol_Text, C_MUTED); ImGui::TextWrapped("Bring your PC (Steam) progress to this device. Copy the PC game's save files into %s/saves: the files with 32-character names (like EA1851C2C704EDBCA7A1BC02DFA279F4). Each save is set to the slot it had on Steam; you can pick a different slot for any of them.", pretty(g_set.root).c_str()); ImGui::PopStyleColor();
+      if (g_steam.loading || !g_steam.read) ImGui::TextColored(C_MUTED, "Reading the saves folder... The first time, working out the Steam slot order can take up to a minute.");
       else {
         if (!v["error"].str().empty()) ImGui::TextColored(C_WARN, "%s", v["error"].str().c_str()); else if (v.t != json::OBJ) ImGui::TextColored(C_WARN, "The saves folder could not be read.");
-        if (v["files"].num() > 0 && !v["matched"].b) { ImGui::SetNextItemWidth(px(300)); if (!g_steamIdBuf[0] && !g_set.steamId.empty()) snprintf(g_steamIdBuf, sizeof g_steamIdBuf, "%s", g_set.steamId.c_str());
-            ImGui::InputTextWithHint("##sid", "Steam friend code", g_steamIdBuf, sizeof g_steamIdBuf, ImGuiInputTextFlags_CharsDecimal); ImGui::SameLine();
-            if (ImGui::Button("Check")) { g_set.steamId = g_steamIdBuf; saveSettings(); g_steam.read = false; }
-            ImGui::TextColored(C_MUTED, "Steam shows your friend code in Friends > Add a Friend."); }
-        if (v["matched"].b) {
-            for (auto& e : v["slots"].a) { std::string sl = e["slot"].str(); bool on = g_set.importSlots.count(sl) > 0; char t[200];
+        if (!v["note"].str().empty()) { ImGui::PushStyleColor(ImGuiCol_Text, C_MUTED); ImGui::TextWrapped("%s", v["note"].str().c_str()); ImGui::PopStyleColor(); }
+        if (!v["slots"].a.empty()) {
+            static const char* kTargets[7] = {"Don't import", "Auto save", "Slot 1", "Slot 2", "Slot 3", "Slot 4", "Slot 5"};
+            static const char* kSlotIds[6] = {"AUTO_SAVE", "SAVE_DATA_1", "SAVE_DATA_2", "SAVE_DATA_3", "SAVE_DATA_4", "SAVE_DATA_5"};
+            int n = 0;
+            for (auto& e : v["slots"].a) { std::string key = e["key"].str(), from = e["slot"].str(); n++; char t[240];
+                std::string name = from.empty() ? "Steam save " + std::to_string(n) : "Steam " + slotName(from);
                 if (e["listed"].b) { time_t st = (time_t)e["saved"].num(); char d[40] = "?"; if (st > 0) strftime(d, sizeof d, "%Y-%m-%d %H:%M", localtime(&st)); long pt = (long)e["time"].num();
-                    snprintf(t, sizeof t, "%s    %ld h %02ld min played, saved %s", slotName(sl).c_str(), pt / 3600, pt / 60 % 60, d); }
-                else snprintf(t, sizeof t, "%s    (not in the Steam slot list, cannot be imported)", slotName(sl).c_str());
-                ImGui::PushID(sl.c_str()); if (!e["listed"].b) ImGui::BeginDisabled();
-                if (ImGui::Checkbox(t, &on) && tapOk()) { if (on) g_set.importSlots.insert(sl); else g_set.importSlots.erase(sl); saveSettings(); }
+                    snprintf(t, sizeof t, "%s    %ld h %02ld min played, saved %s", name.c_str(), pt / 3600, pt / 60 % 60, d); }
+                else snprintf(t, sizeof t, "%s    (not in the Steam slot list, cannot be imported)", name.c_str());
+                int cur = 0; for (auto& c : g_set.importSlots) if (c.compare(0, key.size() + 1, key + ">") == 0) for (int k = 0; k < 6; k++) if (c.substr(key.size() + 1) == kSlotIds[k]) cur = k + 1;
+                ImGui::PushID(key.c_str()); if (!e["listed"].b) ImGui::BeginDisabled();
+                ImGui::SetNextItemWidth(px(260));
+                if (ImGui::BeginCombo("##to", kTargets[cur])) {
+                    for (int k = 0; k < 7; k++) if (ImGui::Selectable(kTargets[k], k == cur) && tapOk()) {
+                        for (auto it = g_set.importSlots.begin(); it != g_set.importSlots.end();) {   // one save per slot: drop this save's old choice and any other save sent to the same slot
+                            size_t gt = it->find('>'); bool mine = it->compare(0, key.size() + 1, key + ">") == 0, same = k > 0 && gt != std::string::npos && it->substr(gt + 1) == kSlotIds[k - 1];
+                            it = mine || same ? g_set.importSlots.erase(it) : std::next(it); }
+                        if (k > 0) g_set.importSlots.insert(key + ">" + kSlotIds[k - 1]); saveSettings(); }
+                    ImGui::EndCombo(); }
+                ImGui::SameLine(); ImGui::TextUnformatted(t);
                 if (!e["listed"].b) ImGui::EndDisabled(); ImGui::PopID(); }
-            if (!v["slots"].a.empty()) {
-                if (ImGui::Checkbox("Import the ticked slots at the next START", &g_set.importSaves)) saveSettings();
-                ImGui::PushStyleColor(ImGuiCol_Text, C_MUTED); ImGui::TextWrapped("Each ticked slot replaces the same slot in X DiVE on this device (Auto save to Auto save, Slot 1 to Slot 1...). Your current X DiVE saves are backed up to saves/backup first. If you used mods on PC, turn on the same mods here before loading those saves."); ImGui::PopStyleColor();
-                if (!v["androidKeys"].b) ImGui::TextColored(C_WARN, "X DiVE may need to run once with this loader version first, so the loader learns its save names. If the import cannot run yet, START says so and it runs at the next START."); } }
+            if (ImGui::Checkbox("Import the chosen saves at the next START", &g_set.importSaves)) saveSettings();
+            ImGui::PushStyleColor(ImGuiCol_Text, C_MUTED); ImGui::TextWrapped("Each save replaces the slot picked for it in X DiVE on this device. Your current X DiVE saves are backed up to saves/backup first. If you used mods on PC, turn on the same mods here before loading those saves."); ImGui::PopStyleColor();
+            if (!v["androidKeys"].b) ImGui::TextColored(C_WARN, "X DiVE may need to run once with this loader version first, so the loader learns its save names. If the import cannot run yet, START says so and it runs at the next START."); }
         if (ImGui::Button("Check the saves folder again")) g_steam.read = false; }
     }
     { bool again; { std::lock_guard<std::mutex> lk(g_mx); again = !g_steam.read && !g_steam.loading; } if (again) readSteamSaves(); }
+    ImGui::Spacing();
+    sectionTitle("S A V E S"); ImGui::Spacing();
+    if (ImGui::Checkbox("Save protection", &g_set.saveProtection)) saveSettings();
+    ImGui::PushStyleColor(ImGuiCol_Text, C_MUTED); ImGui::TextWrapped("Keeps your saves loading when you switch mods off. If your saves own or use characters or weapons from a mod that is switched off, X DiVE stops on its loading screen. With this on, START keeps such mods on by itself (and says which). With it off, START asks first."); ImGui::PopStyleColor();
     ImGui::Spacing();
     sectionTitle("G A M E"); ImGui::Spacing();
     if (g_maxHz > 60) { char t[96]; snprintf(t, sizeof t, "Unlock frame rate (up to this screen's maximum, %d FPS)", g_maxHz); if (ImGui::Checkbox(t, &g_set.unlockFps)) saveSettings();
@@ -445,7 +566,7 @@ static void settingsView(float w, float h) {
     sectionTitle("F I L E S"); ImGui::Spacing();
     { std::string r = pretty(g_set.root); ImGui::TextColored(C_MUTED, "Loader folder"); ImGui::TextWrapped("%s", r.c_str());
       if (ImGui::Button("Change folder...", ImVec2(px(220), 0))) openPicker(false);
-      ImGui::Spacing(); ImGui::TextWrapped("mods: PC mod folders\nconfig: .cfg files for code mods\nsaves: Steam save files to import (backups of replaced saves go in saves/backup)\nlogs: last-start.log\ncache: converted mods (safe to delete)\nGame files replaced for icons are backed up next to the game and restored when you change mods."); }
+      ImGui::Spacing(); ImGui::TextWrapped("mods: PC mod folders\napkmods: mods already converted for Android\nconfig: .cfg files for code mods\nsaves: Steam save files to import (backups of replaced saves go in saves/backup)\nlogs: last-start.log\ncache: converted mods (safe to delete)\nGame files replaced for icons are backed up next to the game and restored when you change mods."); }
     ImGui::EndChild();
 }
 static void runPopup(float w) {
@@ -466,9 +587,19 @@ static void runPopup(float w) {
         for (auto& p : g_run.problems) ImGui::TextColored(C_WARN, "%s", p.c_str());
         if (g_set.verboseLog || g_run.done) for (auto& l : g_run.log) ImGui::TextColored(C_MUTED, "%s", l.c_str()); if (!g_run.done) ImGui::SetScrollHereY(1.0f);
         ImGui::EndChild();
-        if (g_run.done) { if (primaryButton("OK", ImVec2(-1, px(44)))) { g_run.show = false; ImGui::CloseCurrentPopup(); } }
+        if (g_run.done && !g_run.ok && !g_run.missing.empty()) {   // the saves need mods that are switched off
+            ImGui::Spacing(); ImGui::TextColored(C_WARN, "Switched off, but your saves use their characters or weapons:"); for (auto& m : g_run.missing) ImGui::BulletText("%s", m.second.c_str());
+            if (!g_set.saveProtection) { ImGui::PushStyleColor(ImGuiCol_Text, C_MUTED); ImGui::TextWrapped("Tip: turn on Save protection in Settings, and START keeps mods like these on by itself whenever your saves need them."); ImGui::PopStyleColor(); }
+            ImGui::Spacing(); float bw = (ImGui::GetContentRegionAvail().x - px(10)) / 2;
+            if (primaryButton("Turn them on and START", ImVec2(bw, px(44)))) { g_after = 1; g_run.show = false; ImGui::CloseCurrentPopup(); } ImGui::SameLine();
+            if (ImGui::Button("Start anyway", ImVec2(bw, px(44)))) { g_after = 2; g_run.show = false; ImGui::CloseCurrentPopup(); }
+            if (ImGui::Button("Cancel", ImVec2(-1, px(40)))) { g_run.show = false; ImGui::CloseCurrentPopup(); } }
+        else if (g_run.done) { if (primaryButton("OK", ImVec2(-1, px(44)))) { g_run.show = false; ImGui::CloseCurrentPopup(); } }
         ImGui::EndPopup();
     }
+    if (g_after) { int a = g_after; g_after = 0;
+        if (a == 1) { std::lock_guard<std::mutex> lk(g_mx); for (auto& mm : g_run.missing) for (auto& m : g_mods) if (m.id == mm.first) m.on = true; saveSettings(); }
+        g_allowMissing = a == 2; startGame(); }
 }
 
 // ---------------------------------------------------------------- main
