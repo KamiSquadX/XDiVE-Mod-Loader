@@ -111,10 +111,10 @@ static bool findSu() {   // a hint only: Magisk's su folder can be hidden from a
 struct Mod { std::string id, name, author, version, desc, group; bool code = false, converted = false, on = false, bundled = false, apk = false; };   // apk: from apkmods/ (made for Android)
 static std::vector<Mod> g_mods; static std::mutex g_mx; static std::atomic<bool> g_busy{false}, g_scanning{false};
 static std::string g_rootState = "Reading the mods folder...";  static bool g_rootOk = false;
-enum View { DASH, MODS, SETTINGS, PICK }; static View g_view = DASH; static int g_sel = 0; static char g_search[128];
+enum View { DASH, MODS, SETTINGS, PICK, ONLINE }; static View g_view = DASH; static int g_sel = 0; static char g_search[128];
 struct RunState { std::vector<std::string> log; std::string step, scriptOut; int prog = 0, total = 0; bool done = false, ok = false, show = false, finished = false, script = false, scriptRan = false; std::vector<std::string> problems, notes; std::vector<std::pair<std::string, std::string>> missing; } g_run;   // missing: switched-off mods the saves need (id, name)
 static bool g_allowMissing = false; static int g_after = 0;   // g_after: 1 turn the missing mods on and START, 2 START anyway
-struct Settings { bool saveProtection = false, closeAfterStart = false, verboseLog = false, unlockFps = true, importSaves = false; std::string root, steamId; std::set<std::string> importSlots, bundledSeen; int startMethod = 0; bool groupBySubfolder = true; } g_set;   // bundledSeen: bundled mods already offered (new ones start enabled)   // startMethod: 0 auto, 1 root app (su), 2 Run script as root (Thor settings)   // root: the XDiVEModLoader folder (Android path)
+struct Settings { bool saveProtection = false, closeAfterStart = false, verboseLog = false, unlockFps = true, importSaves = false; std::string root, steamId; std::set<std::string> importSlots, bundledSeen; int startMethod = 0; bool groupBySubfolder = true; std::string netName, lobbyServer, lastDirectIp; bool hostModsSave = false; std::set<std::string> hostMods; } g_set;   // bundledSeen: bundled mods already offered (new ones start enabled)   // startMethod: 0 auto, 1 root app (su), 2 Run script as root (Thor settings)   // root: the XDiVEModLoader folder (Android path)
 static std::string jsonStr(const std::string& s) { std::string o = "\""; for (char c : s) { if (c == '"' || c == '\\') o += '\\'; o += c; } return o + "\""; }
 static std::string pretty(const std::string& p) {   // as the player knows it from a file manager
     if (p.compare(0, 19, "/storage/emulated/0") == 0) return "Internal storage" + p.substr(19);
@@ -128,7 +128,9 @@ static void saveSettings() {
     std::string s = "{\"enabled\":["; bool f = true; for (auto& id : on) { s += (f ? "" : ",") + jsonStr(id); f = false; }
     s += "],\"saveProtection\":" + std::string(g_set.saveProtection ? "true" : "false") + ",\"closeAfterStart\":" + (g_set.closeAfterStart ? "true" : "false") + ",\"verboseLog\":" + (g_set.verboseLog ? "true" : "false") + ",\"root\":" + jsonStr(g_set.root) + ",\"startMethod\":" + std::to_string(g_set.startMethod) + ",\"startV\":2" + ",\"fpsOff\":" + (g_set.unlockFps ? "false" : "true") + ",\"groupOff\":" + (g_set.groupBySubfolder ? "false" : "true") + ",\"importSaves\":" + (g_set.importSaves ? "true" : "false") + ",\"steamId\":" + jsonStr(g_set.steamId) + ",\"importSlots\":[";
     { bool f2 = true; for (auto& sl : g_set.importSlots) { s += (f2 ? "" : ",") + jsonStr(sl); f2 = false; } } s += "],\"bundledSeen\":[";
-    { bool f2 = true; for (auto& b : g_set.bundledSeen) { s += (f2 ? "" : ",") + jsonStr(b); f2 = false; } } s += "]}";
+    { bool f2 = true; for (auto& b : g_set.bundledSeen) { s += (f2 ? "" : ",") + jsonStr(b); f2 = false; } } s += "]";
+    s += ",\"netName\":" + jsonStr(g_set.netName) + ",\"lobbyServer\":" + jsonStr(g_set.lobbyServer) + ",\"lastDirectIp\":" + jsonStr(g_set.lastDirectIp) + ",\"hostModsSave\":" + (g_set.hostModsSave ? "true" : "false") + ",\"hostMods\":[";
+    { bool f2 = true; for (auto& b : g_set.hostMods) { s += (f2 ? "" : ",") + jsonStr(b); f2 = false; } } s += "]}";
     FILE* fp = fopen(settingsPath().c_str(), "w"); if (fp) { fputs(s.c_str(), fp); fclose(fp); }
     // a copy in the loader folder: uninstalling the app removes its private files only, so a reinstall gets the choices back from here
     if (!g_set.root.empty()) { FILE* f2 = fopen((g_set.root + "/loader-settings.json").c_str(), "w"); if (f2) { fputs(s.c_str(), f2); fclose(f2); } }
@@ -136,7 +138,8 @@ static void saveSettings() {
 static std::set<std::string> loadSettings(const std::string& path = std::string()) {
     std::set<std::string> on; FILE* fp = fopen((path.empty() ? settingsPath() : path).c_str(), "r"); if (!fp) return on; std::string s; char b[4096]; size_t n; while ((n = fread(b, 1, sizeof b, fp)) > 0) s.append(b, n); fclose(fp);
     json::V v; if (!json::parse(s, v)) return on; for (auto& e : v["enabled"].a) on.insert(e.str()); g_savedOn = on;
-    g_set.saveProtection = v["saveProtection"].b; g_set.closeAfterStart = v["closeAfterStart"].b; g_set.verboseLog = v["verboseLog"].b; g_set.root = v["root"].str(); g_set.startMethod = v["startV"].num() >= 2 ? (int)v["startMethod"].num() : 0; g_set.unlockFps = !v["fpsOff"].b; g_set.groupBySubfolder = !v["groupOff"].b; g_set.importSaves = v["importSaves"].b; g_set.steamId = v["steamId"].str(); g_set.importSlots.clear(); for (auto& e : v["importSlots"].a) g_set.importSlots.insert(e.str()); g_set.bundledSeen.clear(); for (auto& e : v["bundledSeen"].a) g_set.bundledSeen.insert(e.str()); return on;
+    g_set.saveProtection = v["saveProtection"].b; g_set.closeAfterStart = v["closeAfterStart"].b; g_set.verboseLog = v["verboseLog"].b; g_set.root = v["root"].str(); g_set.startMethod = v["startV"].num() >= 2 ? (int)v["startMethod"].num() : 0; g_set.unlockFps = !v["fpsOff"].b; g_set.groupBySubfolder = !v["groupOff"].b; g_set.importSaves = v["importSaves"].b; g_set.steamId = v["steamId"].str(); g_set.importSlots.clear(); for (auto& e : v["importSlots"].a) g_set.importSlots.insert(e.str()); g_set.bundledSeen.clear(); for (auto& e : v["bundledSeen"].a) g_set.bundledSeen.insert(e.str());
+    g_set.netName = v["netName"].str(); g_set.lobbyServer = v["lobbyServer"].str(); g_set.lastDirectIp = v["lastDirectIp"].str(); g_set.hostModsSave = v["hostModsSave"].b; g_set.hostMods.clear(); for (auto& e : v["hostMods"].a) g_set.hostMods.insert(e.str()); return on;
 }
 // ---------------------------------------------------------------- bundled collabs
 static bool writeText(const std::string& p, const std::string& t); static bool readAll(const std::string& p, std::string& t);
@@ -171,11 +174,28 @@ static void unpackBundled(const std::string& root) {
         if (untar(("bundled/" + id + ".tar").c_str(), root + "/cache/bundled") && writeText(dir + "/.bundle", md5)) continue;
         std::lock_guard<std::mutex> lk(g_mx); g_rootState = "The bundled mods could not be set up in " + pretty(root) + "/cache/bundled. Check free space, then tap Rescan."; }
 }
+// assets/online/list.txt: "<pack> <md5>" per pack the app adds to online starts (the online game's title screen, main
+// menu and music), <pack>.tar beside it, unpacked to <root>/cache/online/<pack>/ the same way. Not shown as mods.
+static void unpackOnline(const std::string& root) {
+    size_t n = 0; char* list = (char*)SDL_LoadFile("online/list.txt", &n); std::string l = list ? std::string(list, n) : std::string(); if (list) SDL_free(list);
+    for (size_t a = 0; a < l.size();) { size_t e = l.find('\n', a); if (e == std::string::npos) e = l.size(); std::string line = l.substr(a, e - a); a = e + 1;
+        size_t sp = line.find(' '); if (sp == std::string::npos) continue; std::string id = line.substr(0, sp), md5 = line.substr(sp + 1);
+        std::string dir = root + "/cache/online/" + id, stamp; readAll(dir + "/.bundle", stamp); if (stamp == md5) continue;
+        { std::lock_guard<std::mutex> lk(g_mx); g_rootState = "Setting up X DiVE Online (first launch, this takes a moment)..."; }
+        removeAll(dir); mkdirsP(root + "/cache/online");
+        if (untar(("online/" + id + ".tar").c_str(), root + "/cache/online") && writeText(dir + "/.bundle", md5)) continue;
+        std::lock_guard<std::mutex> lk(g_mx); g_rootState = "X DiVE Online's files could not be set up in " + pretty(root) + "/cache/online. Check free space, then tap Rescan."; }
+}
+static std::vector<std::string> onlinePacks(const std::string& root) {   // the unpacked packs, as START list ids ("~<pack>")
+    std::vector<std::string> r; size_t n = 0; char* list = (char*)SDL_LoadFile("online/list.txt", &n); std::string l = list ? std::string(list, n) : std::string(); if (list) SDL_free(list);
+    for (size_t a = 0; a < l.size();) { size_t e = l.find('\n', a); if (e == std::string::npos) e = l.size(); std::string line = l.substr(a, e - a); a = e + 1;
+        size_t sp = line.find(' '); struct stat st; if (sp != std::string::npos && stat((root + "/cache/online/" + line.substr(0, sp) + "/.bundle").c_str(), &st) == 0) r.push_back("~" + line.substr(0, sp)); }
+    return r; }
 static void rescan() {
     if (g_scanning.exchange(true)) return;
     std::thread([] {
         std::string root; { std::lock_guard<std::mutex> lk(g_mx); root = g_set.root; } if (root.empty()) { g_scanning = false; return; }
-        unpackBundled(root);
+        unpackBundled(root); unpackOnline(root);
         std::string out; bool ok = runTool("scan --root " + shellQuote(root), [&](const std::string& l) { out += l; });
         std::lock_guard<std::mutex> lk(g_mx); std::set<std::string> on = loadSettings(); for (auto& m : g_mods) if (m.on) on.insert(m.id);
         json::V v; if (ok && json::parse(out, v) && v.t == json::ARR) { g_rootOk = true; g_rootState = "Mods folder ready";
@@ -200,9 +220,11 @@ static void runLine(const std::string& l) { auto& r = g_run;   // one line of th
     else if (!l.compare(0, 5, "KEPT ")) { for (auto& m : g_mods) if (m.id == l.substr(5)) m.on = true; saveSettings(); r.notes.push_back("Save protection kept a mod on: your saves use its characters or weapons"); } else if (!l.compare(0, 6, "SAVES ")) { r.notes.push_back(l.substr(6)); g_set.importSaves = false; saveSettings(); } else if (!l.compare(0, 5, "DONE ")) { r.step = l.substr(5); r.ok = true; r.finished = true; } else if (!l.compare(0, 6, "ERROR ")) { r.step = l.substr(6); r.ok = false; r.finished = true; }
     if (!l.compare(0, 15, "SCRIPT finished") && !r.finished) { r.finished = true; r.ok = false; r.step = "The start script ended before X DiVE started. See logs/script.txt in the loader folder."; }
     r.log.push_back(l); if (r.log.size() > 400) r.log.erase(r.log.begin()); }
+static std::string g_startOnline;   // online.json for the game when START is pressed in an Online room, else empty
 static std::string startArgs(const std::string& modsFile) {
     std::string a = "start --root " + shellQuote(g_set.root) + " --mods-file " + shellQuote(modsFile) + " --lib " + shellQuote(g_libDir) + " --self-lib " + shellQuote(g_libDir);
-    if (g_set.saveProtection) a += " --flag SAVEPROTECT";
+    if (g_set.saveProtection && g_startOnline.empty()) a += " --flag SAVEPROTECT";   // online rooms decide the mods
+    if (!g_startOnline.empty()) a += " --flag " + shellQuote("online.json=" + g_startOnline);
     if (g_allowMissing) { a += " --allow-missing"; g_allowMissing = false; }   // one start only
     if (g_set.unlockFps && g_maxHz > 60) a += " --flag FPS_" + std::to_string(g_maxHz);
     if (g_set.importSaves && !g_set.importSlots.empty()) { std::string l; for (auto& sl : g_set.importSlots) l += (l.empty() ? "" : ",") + sl; a += " --import-saves " + shellQuote(l); if (!g_set.steamId.empty()) a += " --steam-id " + shellQuote(g_set.steamId); }
@@ -211,9 +233,10 @@ static bool writeText(const std::string& p, const std::string& t) { FILE* f = fo
 static bool readAll(const std::string& p, std::string& t) { FILE* f = fopen(p.c_str(), "r"); if (!f) return false; t.clear(); char b[8192]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) t.append(b, n); fclose(f); return true; }
 static std::atomic<int> g_waitGen{0};
 static void startWith(bool useScriptRunner, const std::string& list);
+static std::string startOnlineInfo(std::string& list);
 static void startGame() {
     if (g_busy.exchange(true)) return;
-    std::string list; { std::lock_guard<std::mutex> lk(g_mx); for (auto& m : g_mods) if (m.on) list += m.id + "\n"; g_run = RunState(); g_run.show = true; g_run.step = "Preparing"; }
+    std::string list; { std::lock_guard<std::mutex> lk(g_mx); g_startOnline = startOnlineInfo(list); if (g_startOnline.empty()) for (auto& m : g_mods) if (m.on) list += m.id + "\n"; g_run = RunState(); g_run.show = true; g_run.step = "Preparing"; }
     if (g_set.startMethod != 0) { startWith(g_set.startMethod == 2, list); return; }
     // Automatic: ask for root (Magisk, KernelSU, APatch...). With no root app at all, use Run script as root (AYN Thor).
     // A root app that is there but says no is reported as such: that device has no Thor script to fall back to.
@@ -329,6 +352,11 @@ static void dragScroll() { // touch: drag a list to scroll it
     ImGuiIO& io = ImGui::GetIO(); if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && ImGui::IsMouseDragging(0, px(6))) { ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y); }
 }
 
+#include "online.inc"
+static std::string startOnlineInfo(std::string& list) { if (!g_net.inRoom) return std::string(); list = g_net.sessionMods;
+    for (auto& p : onlinePacks(g_set.root)) list += p + "\n";   // the online game's title, menu and music (startGame already holds g_mx)
+    return g_net.sessionInfo; }
+
 // ---------------------------------------------------------------- folder picker (first start, and Settings > Change folder)
 static const char* kLegacyRoot = "/storage/emulated/0/XDiVEModLoader";   // where 0.0.1alpha kept everything
 struct Picker { bool first = true, loading = false, busy = false, moveOld = true, naming = false, focus = false; int gen = 0; char name[96] = "";
@@ -412,7 +440,8 @@ static void header(float w) {
     float r = px(18); ImVec2 c(p.x + r, p.y + r + px(2)); dl->AddCircleFilled(c, r, ImGui::GetColorU32(C_ACCENT)); dl->AddText(g_bold, g_bold->FontSize, ImVec2(c.x - px(7), c.y - g_bold->FontSize / 2), IM_COL32_WHITE, "X");
     ImGui::SetCursorScreenPos(ImVec2(p.x + r * 2 + px(14), p.y)); ImGui::BeginGroup(); ImGui::PushFont(g_big); ImGui::Text("MEGA MAN X DiVE Offline"); ImGui::PopFont(); ImGui::TextColored(C_MUTED, "ANDROID MOD LOADER"); ImGui::EndGroup();
     float bw = px(120), y = p.y + px(4);
-    if (g_view == DASH) { ImGui::SetCursorScreenPos(ImVec2(p.x + w - bw * 2 - px(10), y)); if (ImGui::Button("Settings", ImVec2(bw, 0))) g_view = SETTINGS; ImGui::SameLine(); if (ImGui::Button("Mods", ImVec2(bw, 0))) g_view = MODS; }
+    if (g_view == DASH) { ImGui::SetCursorScreenPos(ImVec2(p.x + w - bw * 3 - px(20), y)); if (ImGui::Button("Settings", ImVec2(bw, 0))) g_view = SETTINGS; ImGui::SameLine(); if (ImGui::Button("Mods", ImVec2(bw, 0))) g_view = MODS;
+        ImGui::SameLine(); if (ImGui::Button(g_net.inRoom ? "Online *" : "Online", ImVec2(bw, 0))) { onlineEnter(); g_view = ONLINE; } }
     else if (g_view != PICK) { ImGui::SetCursorScreenPos(ImVec2(p.x + w - bw, y)); if (ImGui::Button("< Back", ImVec2(bw, 0))) g_view = DASH; }
     ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + px(64))); ImVec2 a = ImGui::GetCursorScreenPos();
     dl->AddRectFilledMultiColor(a, ImVec2(a.x + w, a.y + px(2)), ImGui::GetColorU32(C_ACCENT), ImGui::GetColorU32(C_ACCENT_DIM), ImGui::GetColorU32(rgb(0.2f, 0.2f, 0.35f)), ImGui::GetColorU32(C_ACCENT));
@@ -634,14 +663,17 @@ int main(int, char**) {
         if (!g_filesOk) { ImGui::BeginChild("perm", ImVec2(W, bodyH), ImGuiChildFlags_Borders); sectionTitle("F I L E   A C C E S S"); ImGui::Spacing();
             ImGui::TextWrapped("X DiVE Mod Loader needs \"All files access\" to read your mods and to let you pick its folder.\nTap the button, switch on \"Allow access to manage all files\" for X DiVE Mod Loader, then come back.");
             ImGui::Spacing(); if (primaryButton("Allow file access", ImVec2(px(300), px(50)))) javaCall("askAllFiles", false); ImGui::EndChild(); }
-        else if (g_view == DASH) dashboard(W, bodyH); else if (g_view == MODS) modsView(W, bodyH); else if (g_view == PICK) pickerView(W, bodyH); else settingsView(W, bodyH);
+        else if (g_view == DASH) dashboard(W, bodyH); else if (g_view == MODS) modsView(W, bodyH); else if (g_view == PICK) pickerView(W, bodyH); else if (g_view == ONLINE) { ImGui::PushStyleColor(ImGuiCol_ChildBg, rgb(0, 0, 0, 0)); ImGui::BeginChild("onlinepage", ImVec2(W, bodyH), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar); ImGui::PopStyleColor(); onlineView(W, bodyH); ImGui::EndChild(); }   // fixed height: keeps the footer in place
+        else settingsView(W, bodyH);
         // footer: divider, version (bottom-left), START (bottom-right)
         ImVec2 fp = ImGui::GetCursorScreenPos(); ImGui::GetWindowDrawList()->AddLine(ImVec2(fp.x, fp.y + px(8)), ImVec2(fp.x + W, fp.y + px(8)), ImGui::GetColorU32(C_ACCENT_DIM), px(1.5f));
         int on = 0; { std::lock_guard<std::mutex> lk(g_mx); for (auto& m : g_mods) on += m.on; }
-        ImGui::SetCursorScreenPos(ImVec2(fp.x, fp.y + px(24))); ImGui::TextColored(C_MUTED, "%d mod%s enabled", on, on == 1 ? "" : "s");
+        ImGui::SetCursorScreenPos(ImVec2(fp.x, fp.y + px(24)));
+        { std::string room; { std::lock_guard<std::mutex> lk(g_mx); if (g_net.inRoom) room = g_net.room["name"].str(); }
+          if (!room.empty()) ImGui::TextColored(C_GLOW, "Online: %s", room.c_str()); else ImGui::TextColored(C_MUTED, "%d mod%s enabled", on, on == 1 ? "" : "s"); }
         ImGui::SetCursorScreenPos(ImVec2(fp.x + px(2), fp.y + footer - ImGui::GetTextLineHeight() - px(2))); ImGui::TextColored(C_MUTED, "v%s", XD_VERSION);
         ImGui::SetCursorScreenPos(ImVec2(fp.x + W - px(240), fp.y + px(18)));
-        if (primaryButton(g_busy ? "STARTING..." : "START", ImVec2(px(240), px(50)), g_rootOk && !g_busy && g_view != PICK && !g_set.root.empty())) startGame();
+        if (primaryButton(g_busy ? "STARTING..." : g_net.inRoom ? "START ONLINE" : "START", ImVec2(px(240), px(50)), g_rootOk && !g_busy && g_view != PICK && !g_set.root.empty())) startGame();
         runPopup(W);
         ImGui::End();
         ImGui::Render(); int fw, fh; SDL_GetWindowSizeInPixels(win, &fw, &fh); glViewport(0, 0, fw, fh); glClearColor(C_BG.x, C_BG.y, C_BG.z, 1); glClear(GL_COLOR_BUFFER_BIT);

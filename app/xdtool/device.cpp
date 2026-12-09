@@ -71,7 +71,9 @@ std::vector<std::string> findMods(const std::string& root) { std::vector<std::st
 // APK mods: mods already converted for Android (the loader's own output: bundles.json, bundles/, sounds/, Tables...),
 // put in apkmods/ by the player. Their ids are "apk:<folder>"; START installs them as they are, without converting.
 static bool isApk(const std::string& rel) { return rel.compare(0, 4, "apk:") == 0; }
-static std::string modDir(const std::string& root, const std::string& rel) { return rel.compare(0, 1, "@") == 0 ? root + "/cache/bundled/" + rel.substr(1) : isApk(rel) ? root + "/apkmods/" + rel.substr(4) : root + "/mods/" + rel; }
+// "~<pack>": a pack the app ships for online starts (cache/online/<pack>/, already in the made-for-Android format), never listed as a mod
+static bool isOnlinePack(const std::string& rel) { return rel.compare(0, 1, "~") == 0; }
+static std::string modDir(const std::string& root, const std::string& rel) { return isOnlinePack(rel) ? root + "/cache/online/" + rel.substr(1) : rel.compare(0, 1, "@") == 0 ? root + "/cache/bundled/" + rel.substr(1) : isApk(rel) ? root + "/apkmods/" + rel.substr(4) : root + "/mods/" + rel; }
 static json::V collabInfo(const std::string& root, const std::string& rel) {
     json::V v; if (rel.compare(0, 1, "@") != 0) return v; std::string g = rel.substr(1, rel.find('/') - 1), s; if (conv::readText(root + "/cache/bundled/" + g + "/collab.json", s)) json::parse(s, v); return v; }
 static void sigOf(const std::string& p, std::string& s) { struct stat st; if (stat(p.c_str(), &st)) return; if (S_ISDIR(st.st_mode)) { for (auto& e : listDir(p)) sigOf(p + "/" + e, s); } else s += p + ":" + std::to_string(st.st_size) + ":" + std::to_string((long long)st.st_mtime) + ";"; }
@@ -355,7 +357,7 @@ int start(const Options& o, Out cb) {
     // convert changed mods
     std::vector<std::string> convDirs, modDirs, convIds; int i = 0;
     for (auto& rel : enabled) { i++; std::string d = modDir(root, rel); if (!isDir(d)) { out("PROBLEM mod folder missing: " + rel); continue; }
-        if (isApk(rel)) { out("PROGRESS " + std::to_string(i) + " " + std::to_string(enabled.size()) + " " + rel + " (made for Android)"); modDirs.push_back(d); convDirs.push_back(d); convIds.push_back(rel); continue; }
+        if (isApk(rel) || isOnlinePack(rel)) { out("PROGRESS " + std::to_string(i) + " " + std::to_string(enabled.size()) + " " + rel + " (made for Android)"); modDirs.push_back(d); convDirs.push_back(d); convIds.push_back(rel); continue; }
         std::string cache = root + "/cache/conv/" + safeName(rel), sig = modSig(d), have; modDirs.push_back(d); convDirs.push_back(cache); convIds.push_back(rel);
         if (conv::readText(cache + "/sig.txt", have) && have == sig) { out("PROGRESS " + std::to_string(i) + " " + std::to_string(enabled.size()) + " " + rel + " (already converted)"); continue; }
         out("STEP Converting " + rel); out("PROGRESS " + std::to_string(i) + " " + std::to_string(enabled.size()) + " " + rel); removeTree(cache);
@@ -392,7 +394,7 @@ int start(const Options& o, Out cb) {
         out("INFO " + std::to_string(rep) + " game image sets updated (originals backed up)"); }
     if (!sprites.empty()) installMod(sprites, "_images");
     conv::writeText(xm + "/enabled.txt", enabledTxt); conv::writeText(xm + "/installed.txt", list);
-    for (auto& f : o.flags) conv::writeText(xm + "/" + f, "");
+    for (auto& f : o.flags) { size_t eq = f.find('='); if (eq == std::string::npos) conv::writeText(xm + "/" + f, ""); else if (f.find('/') > eq) conv::writeText(xm + "/" + f.substr(0, eq), f.substr(eq + 1)); }   // NAME or NAME=content (online.json)
     ownTree(xm, g.uid, g.extGid, g.extCtx);
     out("INFO " + std::to_string(files) + " files installed for " + std::to_string(convDirs.size()) + " mods");
     // library
@@ -409,8 +411,12 @@ int start(const Options& o, Out cb) {
     if (!pid) { out("ERROR the game did not start"); return 5; }
     if (!ready) { out("ERROR the game did not finish starting"); return 5; }
     for (int t = 0; t < 120; t++) { std::string l = sh("logcat -d -s LicenseClient 2>/dev/null | grep -iE 'succeeded|failed|error' | tail -n 1"); if (!l.empty()) { out("INFO license: " + l.substr(l.rfind(':') + 1)); break; } usleep(250000); }
-    // wait until the game's C# runtime is running (its own log lines show managed code), so the library never meets a half-started runtime
-    { int lt = -1; bool managed = false; for (int t = 0; t < 900 && !managed; t++) { std::string l = sh("logcat -d -s Unity:I IL2CPP:I 2>/dev/null | grep -E 'UnityEngine\.|Locale' | tail -n 3");
+    // wait until the game's C# runtime is running, so the library never meets a half-started runtime: its metadata file is
+    // mapped while it starts (2 s later it's up), or its own log lines show managed code. As early as that, so the mods are
+    // in before the game builds its first screens (the online title must be the first title); the library itself then
+    // waits for the game's managers.
+    { int lt = -1, mt = -1; bool managed = false; for (int t = 0; t < 900 && !managed; t++) { std::string l = sh("logcat -d -s Unity:I IL2CPP:I 2>/dev/null | grep -E 'UnityEngine\.|Locale' | tail -n 3");
+        if (mt < 0 && mapBase(pid, "global-metadata.dat")) mt = t; if (mt >= 0 && t - mt >= 8) managed = true;
         if (l.find("UnityEngine.") != std::string::npos) managed = true; else if (l.find("Locale") != std::string::npos && lt < 0) lt = t; if (lt >= 0 && t - lt > 80) managed = true; if (!managed) usleep(250000); if (!pidOf(o.pkg)) { out("ERROR the game closed while starting"); return 5; } }
       out(std::string("INFO game runtime ") + (managed ? "ready" : "not confirmed, continuing")); }
     sleep(1); if (pidOf(o.pkg) != pid) { pid = pidOf(o.pkg); if (!pid) { out("ERROR the game closed while starting"); return 5; } }

@@ -9,6 +9,7 @@
 !/docs/
 !/app/
 !/core/
+!/server/
 !/loader/
 /loader/*
 !/loader/json.h
@@ -27,3 +28,4 @@
 *.so
 *.o
 /app/android/app/src/main/assets/bundled/
+/app/android/app/src/main/assets/online/

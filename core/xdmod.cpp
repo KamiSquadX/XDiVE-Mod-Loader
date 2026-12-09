@@ -170,16 +170,22 @@ static bool caveFor(uintptr_t t) {
             uintptr_t a = q->base + ph.p_vaddr, e = a + ph.p_memsz; if (q->t < a || q->t >= e) continue;
             uintptr_t pg = (uintptr_t)getpagesize(); q->start = (e + 15) & ~(uintptr_t)15; q->end = (e + pg - 1) & ~(pg - 1); }
         return 1; }, &q);
-    if (q.end < q.start + 256) return false;
-    g_island = (uint8_t*)q.start; g_islandSize = q.end - q.start; g_islandInLib = true; g_used = 0; return true; }
+    static std::set<uintptr_t> taken; if (q.end < q.start + 256 || taken.count(q.start)) return false;   // a cave is used once: never written over again
+    taken.insert(q.start); g_island = (uint8_t*)q.start; g_islandSize = q.end - q.start; g_islandInLib = true; g_used = 0; return true; }
 static bool islandWrite(const std::function<void()>& w) {   // the library's own pages are read+execute: open them briefly
     if (!g_islandInLib) { w(); return true; }
     uintptr_t pg = (uintptr_t)getpagesize(), a = (uintptr_t)g_island & ~(pg - 1), e = ((uintptr_t)g_island + g_islandSize + pg - 1) & ~(pg - 1);
     if (mprotect((void*)a, e - a, PROT_READ | PROT_WRITE | PROT_EXEC)) return false; w(); mprotect((void*)a, e - a, PROT_READ | PROT_EXEC); return true; }
+// A hook is a 16-byte jump near the game's code (the branch at the target reaches +-128 MB), and a 32-byte trampoline that
+// may be anywhere (it jumps back by absolute address): the free space at the end of the game's code holds 56 jumps.
+static uint8_t* g_tramp; static size_t g_trampUsed = 0x4000;
+static uint32_t* trampSlot() {
+    if (g_trampUsed + 32 > 0x4000) { void* p = mmap(nullptr, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); if (p == MAP_FAILED) return nullptr; g_tramp = (uint8_t*)p; g_trampUsed = 0; }
+    uint32_t* r = (uint32_t*)(g_tramp + g_trampUsed); g_trampUsed += 32; return r; }
 static bool hook(void* tgt, void* repl, void** orig, const char* name) {
     uintptr_t t = (uintptr_t)tgt; if (!t) { L("hook %s: no address", name); return false; }
     if (!g_island && caveFor(t)) L("hooks: %zu bytes free at the end of the game's code", g_islandSize);
-    if (g_island && (g_used + 48 > g_islandSize || (int64_t)((uintptr_t)g_island - t) >= 0x7000000 || (int64_t)((uintptr_t)g_island - t) <= -0x7000000)) { g_island = nullptr; g_islandInLib = false; }   // full or out of range: map one
+    if (g_island && (g_used + 16 > g_islandSize || (int64_t)((uintptr_t)g_island - t) >= 0x7000000 || (int64_t)((uintptr_t)g_island - t) <= -0x7000000)) { g_island = nullptr; g_islandInLib = false; }   // full or out of range: map one
     for (int64_t d = 0x10000; !g_island && d < 0x7000000; d += 0x10000) for (int s = -1; s <= 1 && !g_island; s += 2) {
         void* p = mmap((void*)((t & ~0xFFFFull) + s * d), 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) continue; int64_t far = (int64_t)((uintptr_t)p - t); if (far < 0x7000000 && far > -0x7000000) { g_island = (uint8_t*)p; g_islandSize = 0x4000; g_used = 0; } else munmap(p, 0x4000); }
@@ -188,9 +194,10 @@ static bool hook(void* tgt, void* repl, void** orig, const char* name) {
     bool pc = (ins & 0x1F000000) == 0x10000000 || (ins & 0x7C000000) == 0x14000000 || (ins & 0xFE000000) == 0x54000000 || (ins & 0x7E000000) == 0x34000000 || (ins & 0x7E000000) == 0x36000000 || (ins & 0x3B000000) == 0x18000000;
     if (pc) { L("hook %s: first instruction cannot be moved", name); return false; }
     auto emit = [](uint32_t* w, uintptr_t d) { w[0] = 0x58000051; w[1] = 0xD61F0220; __builtin_memcpy(w + 2, &d, 8); };
-    uint32_t* j = (uint32_t*)(g_island + g_used); uint32_t* tr = j + 4;
-    if (!islandWrite([&] { emit(j, (uintptr_t)repl); tr[0] = ins; tr[1] = 0xD503201F; emit(tr + 2, t + 4); })) { L("hook %s: island not writable", name); return false; }
-    g_used += 48; *orig = tr; __builtin___clear_cache((char*)j, (char*)j + 48);
+    uint32_t* j = (uint32_t*)(g_island + g_used); uint32_t* tr = trampSlot(); if (!tr) { L("hook %s: no memory for the trampoline", name); return false; }
+    tr[0] = ins; tr[1] = 0xD503201F; emit(tr + 2, t + 4); __builtin___clear_cache((char*)tr, (char*)tr + 32);
+    if (!islandWrite([&] { emit(j, (uintptr_t)repl); })) { L("hook %s: island not writable", name); return false; }
+    g_used += 16; *orig = tr; __builtin___clear_cache((char*)j, (char*)j + 16);
     uintptr_t pg = t & ~0xFFFull; if (mprotect((void*)pg, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC)) { L("hook %s: page not writable", name); return false; }
     *(volatile uint32_t*)t = 0x14000000 | ((uint32_t)(((int64_t)((uintptr_t)j - t)) >> 2) & 0x3FFFFFF); __builtin___clear_cache((char*)t, (char*)t + 4);
     mprotect((void*)pg, 0x1000, PROT_READ | PROT_EXEC); L("hook %s: installed", name); return true;
@@ -201,7 +208,9 @@ static bool hook(void* tgt, void* repl, void** orig, const char* name) {
 #include "sfv.inc"
 // AssetsBundleManager.OnStartLoadSingleAsset: before a mod bundle loads, start loading the bundles it depends on (as Tangerine does on PC)
 static Obj* (*o_LoadOne)(Obj*, Obj*, int, const Method*);
+static bool g_logLoads = false;   // online sessions: log each bundle the game asks for (finds missing ones)
 static Obj* h_LoadOne(Obj* self, Obj* name, int keep, const Method* m) {
+    if (g_logLoads && name) { static std::set<std::string> seen; std::string n = str(name); if (seen.insert(n).second) L("load %s", n.c_str()); }
     if (name && !g_deps.empty()) { auto it = g_deps.find(str(name));
         if (it != g_deps.end()) { static std::set<std::string> told; if (told.insert(it->first).second) L("bundle %s: loading %zu dependencies", it->first.c_str(), it->second.size());
             try { static const Method* sc = M(K("UnityEngine.MonoBehaviour"), "StartCoroutine", 1, "IEnumerator");
@@ -233,6 +242,7 @@ static void logTarget() { Klass* ak = clsNs("UnityEngine", "Application"); auto 
 // read its saves, the names it uses are written to xdmods/savekeys.txt for the loader (read-only for the game's data).
 static std::string g_keysLast; static int g_keysTick;
 static Obj* singleton(const char* name) { Klass* k = cls(name); void* f = k ? ffind(k, "_instance") : nullptr; Obj* o = nullptr; if (f) il2cpp_field_static_get_value(f, &o); return o; }
+#include "online.inc"
 static void saveKeys() {
     if (g_keysTick++ % 20) return;
     static std::string why; auto wait = [](const char* w) { if (why != w) { why = w; L("save names: waiting (%s)", w); } };
@@ -294,10 +304,11 @@ static void tick() {
         if (lm) hook(*(void**)lm, (void*)h_LoadOne, (void**)&o_LoadOne, "AssetsBundleManager.OnStartLoadSingleAsset"); else L("bundle dependencies: OnStartLoadSingleAsset missing"); }
     if (g_fps) logTarget();
     saveKeys();
+    if (g_onlineOn) onlineTick();
     if (g_first) L("mods loaded"); g_first = false;
 }
 static void (*o_Update)(Obj*, const Method*);
-static void h_Update(Obj* self, const Method* m) { o_Update(self, m); if (g_portsOn && g_ready && !g_busy) { g_busy = true; portTick(); g_busy = false; } if (!g_ready || g_busy || ++g_frames % 30) return; g_busy = true; tick(); g_busy = false; }
+static void h_Update(Obj* self, const Method* m) { o_Update(self, m); if ((g_portsOn || g_onlineOn) && g_ready && !g_busy) { g_busy = true; if (g_portsOn) portTick(); if (g_onlineOn) onlineFrame(); g_busy = false; } if (!g_ready || g_busy || ++g_frames % 30) return; g_busy = true; tick(); g_busy = false; }
 
 static void* run(void*) {
     L("X DiVE Mod Loader %s", XD_VERSION);
@@ -314,6 +325,7 @@ static void* run(void*) {
     for (int i = 0; i < 1800; i++) { Klass* mk = cls("AssetsBundleManager"); void* f = mk ? ffind(mk, "_instance") : nullptr; Obj* m = nullptr; if (f) il2cpp_field_static_get_value(f, &m); if (m && fget(m, "dictBundleID")) break; usleep(200000); }
     for (auto& f : list(ROOT)) if (f.compare(0, 4, "FPS_") == 0) g_fps = atoi(f.c_str() + 4);
     if (g_fps > 60) { Klass* dh = cls("DeviceHelper"); auto m = dh ? find(dh, "IsROGPhone", 1) : nullptr; if (m && hook(*(void**)m, (void*)h_IsROG, (void**)&o_IsROG, "IsROGPhone")) L("frame rate: settings offer up to %d FPS", g_fps); else L("frame rate: could not add the %d FPS choice", g_fps); }
+    onlineInit();
     std::vector<std::string> mods = enabledMods(); L("%zu mods enabled", mods.size());
     for (auto& m : mods) {
         std::string base = std::string(ROOT "/") + m; L("mod %s", m.c_str());
